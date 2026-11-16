@@ -70,7 +70,29 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private var generation = 0
     private var currentTab = "Home"
-    private val backStack = mutableListOf<() -> Unit>()
+    private val backStack = BackStack()
+    /** Where focus should go when the next screen render completes. Consumed by reset(). */
+    private sealed class Nav { object Tab : Nav(); object Enter : Nav(); class Restore(val state: ScreenState) : Nav() }
+    /** A screen's scroll offset and focused view (child-index path from body plus a stable key). */
+    private class ScreenState(val scrollY: Int, val path: List<Int>?, val key: String?)
+    private class BackEntry(val screen: () -> Unit, val state: ScreenState)
+    /** Back stack of screens; each entry remembers the scroll/focus of the screen being left. */
+    private inner class BackStack {
+        private val entries = ArrayList<BackEntry>()
+        fun add(screen: () -> Unit) { entries.add(BackEntry(screen, captureState())) }
+        fun pop(): BackEntry? = if (entries.isEmpty()) null else entries.removeAt(entries.lastIndex)
+        fun clear() = entries.clear()
+        fun isEmpty() = entries.isEmpty()
+        fun isNotEmpty() = entries.isNotEmpty()
+    }
+    private var navMode: Nav? = null
+    private var screenNav: Nav = Nav.Tab
+    private var readyGeneration = -1
+    private var loadingFocus: View? = null
+    private var episodeRefresh: (() -> Unit)? = null
+    private var renderedHistory: List<Progress>? = null
+    /** Last loaded result per screen key, so Back re-renders without a network round trip. */
+    private val screenCache = object : LinkedHashMap<String, Any?>(8, .75f, true) { override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any?>?) = size > 8 }
     private val pink = Color.rgb(250, 35, 137)
     private val ink = Color.rgb(16, 16, 22)
     private var homeFeed: Home? = null
@@ -109,7 +131,7 @@ class MainActivity : ComponentActivity() {
                 addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(32), dp(5)))
                 setOnFocusChangeListener { _, _ -> updateTabs() }
                 setOnClickListener {
-                    backStack.clear(); currentTab = tab
+                    backStack.clear(); currentTab = tab; navMode = Nav.Tab
                     when (tab) { "Home" -> home(); "Browse" -> browse(); "Search" -> search(); "Live" -> live(); "Saved" -> saved(); else -> settings() }
                 }
             }
@@ -121,15 +143,16 @@ class MainActivity : ComponentActivity() {
         val scroll = ScrollView(this).apply { isFillViewport = true; clipToPadding = false }
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(10), dp(8), dp(10), dp(30)); clipChildren = false }
         scroll.addView(body); root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(24) }); setContentView(root)
+        navMode = Nav.Tab
         if (!handleLaunch(intent)) home()
         io.execute { LiveHomeChannels.refreshIfNeeded(this) }
         io.execute { runCatching { catalogue } }
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleLaunch(intent) }
     private fun handleLaunch(incoming: Intent): Boolean {
-        if (incoming.action == Intent.ACTION_APPLICATION_PREFERENCES) { currentTab = "Settings"; settings(); return true }
+        if (incoming.action == Intent.ACTION_APPLICATION_PREFERENCES) { backStack.clear(); currentTab = "Settings"; navMode = Nav.Tab; settings(); return true }
         val channel = LiveHomeChannels.channelId(incoming) ?: return false
-        backStack.clear(); currentTab = "Live"; live()
+        backStack.clear(); currentTab = "Live"; navMode = Nav.Tab; live()
         if (channel != "all") { store.lastChannel(channel); startActivity(Intent(this, PlaybackActivity::class.java).putExtra("channel", channel).putExtra("title", "BBC Live")) }
         return true
     }
@@ -138,13 +161,91 @@ class MainActivity : ComponentActivity() {
             platformBack = android.window.OnBackInvokedCallback { navigateBack() }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, platformBack as android.window.OnBackInvokedCallback)
         }
- main.postDelayed(rotate, 8000); main.postDelayed(liveRefresh, 60_000); if (::store.isInitialized && currentTab == "Home" && backStack.isEmpty() && homeFeed != null) renderHome(); if (::store.isInitialized && currentTab == "Live" && backStack.isEmpty() && liveGeneration == generation) { applyLive(liveChannels); if (System.currentTimeMillis() - liveLoadedAt > 60_000) refreshLive() } }
+ main.postDelayed(rotate, 8000); main.postDelayed(liveRefresh, 60_000); if (::store.isInitialized && currentTab == "Home" && backStack.isEmpty() && homeFeed != null && store.history() != renderedHistory) refreshHome(); if (::store.isInitialized && episodePanel == null) episodeRefresh?.invoke(); if (::store.isInitialized && currentTab == "Live" && backStack.isEmpty() && liveGeneration == generation) { applyLive(liveChannels); if (System.currentTimeMillis() - liveLoadedAt > 60_000) refreshLive() } }
     override fun onPause() {
         if (android.os.Build.VERSION.SDK_INT >= 33) (platformBack as? android.window.OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         platformBack = null
         main.removeCallbacks(rotate); main.removeCallbacks(liveRefresh); super.onPause() }
     override fun onDestroy() { directSetup?.cancel(); setupProgress?.dismiss(); episodePanel?.dismiss(); backupProgress?.dismiss(); generation++; searchRevision++; searchTask?.cancel(true); searchWorker.shutdownNow(); main.removeCallbacksAndMessages(null); io.shutdownNow(); super.onDestroy() }
-    private fun navigateBack() { if (episodePanel?.isShowing == true) episodePanel?.dismiss() else if (backStack.isNotEmpty()) backStack.removeAt(backStack.lastIndex).invoke() else if (currentTab != "Home") { currentTab = "Home"; home() } else finish() }
+    private fun navigateBack() {
+        val homeTab = tabViews["Home"]
+        when {
+            episodePanel?.isShowing == true -> episodePanel?.dismiss()
+            backStack.isNotEmpty() -> backStack.pop()?.let { navMode = Nav.Restore(it.state); it.screen() }
+            currentTab != "Home" -> { currentTab = "Home"; navMode = Nav.Tab; homeTab?.requestFocus(); home() }
+            // First Back from Home content returns to the top and the nav row; the next one exits.
+            !tabViews.values.contains(currentFocus) -> { (body.parent as? ScrollView)?.smoothScrollTo(0, 0); ensureFocus(homeTab) }
+            else -> finish()
+        }
+    }
+    private fun captureState(): ScreenState {
+        val focused = currentFocus?.takeIf { it !== body && isDescendant(it, body) }
+        return ScreenState((body.parent as? ScrollView)?.scrollY ?: 0, focused?.let { pathOf(it, body) }, focused?.let(::focusKey))
+    }
+    private fun isDescendant(view: View, root: View): Boolean { var v: Any? = view; while (v is View) { if (v === root) return true; v = v.parent }; return false }
+    private fun pathOf(view: View, root: ViewGroup): List<Int> { val path = ArrayList<Int>(); var v = view; while (v !== root) { val parent = v.parent as ViewGroup; path.add(0, parent.indexOfChild(v)); v = parent }; return path }
+    private fun viewAt(root: ViewGroup, path: List<Int>): View? { var v: View = root; for (i in path) v = (v as? ViewGroup)?.getChildAt(i) ?: return null; return v }
+    // Continue Watching cards carry a tag because their description includes changing progress text.
+    private fun focusKey(view: View): String? = (view.tag as? String) ?: view.contentDescription?.toString()
+    private fun canFocus(view: View) = view.isFocusable && view.isEnabled && view.visibility == View.VISIBLE
+    private fun findFocusable(root: View, match: (View) -> Boolean): View? {
+        if (root.visibility != View.VISIBLE) return null
+        if (canFocus(root) && match(root)) return root
+        if (root is ViewGroup) for (i in 0 until root.childCount) findFocusable(root.getChildAt(i), match)?.let { return it }
+        return null
+    }
+    // Text fields are skipped so arriving on a page never pops up the on-screen keyboard.
+    private fun firstContentItem(): View? = findFocusable(content) { it !is EditText } ?: pageHeader.takeIf { it.parent != null }?.let { header -> findFocusable(header) { it !is EditText } }
+    private fun resolve(state: ScreenState): View? {
+        val path = state.path ?: return null
+        val atPath = viewAt(body, path)?.takeIf(::canFocus)
+        if (atPath != null && (state.key == null || focusKey(atPath) == state.key)) return atPath
+        return state.key?.let { key -> findFocusable(body) { focusKey(it) == key } } ?: atPath
+    }
+    /** The one place focus is guaranteed: preferred view, else the first content item, else the current tab. Never leaves focus null (Fire OS drops D-pad keys then). */
+    private fun ensureFocus(preferred: View?): View? {
+        for (candidate in listOf(preferred, firstContentItem(), tabViews[currentTab])) if (candidate != null && isDescendant(candidate, window.decorView) && candidate.requestFocus()) return candidate
+        return currentFocus
+    }
+    /** Refocuses the view captured in state (or a sensible fallback) and restores the scroll offset once laid out. */
+    private fun restore(state: ScreenState) {
+        // Focus was in the nav row (or nowhere): keep it there rather than pulling it into content.
+        val target = if (state.path == null) currentFocus?.takeIf { tabViews.values.contains(it) } ?: tabViews[currentTab] else resolve(state)
+        ensureFocus(target)
+        val scroller = body.parent as? ScrollView ?: return
+        if (target == null) return
+        val id = generation
+        afterLayout { if (generation == id) {
+            scroller.scrollTo(0, state.scrollY); if (!target.hasFocus()) target.requestFocus()
+            // Screens that post their own scroll fix-ups (search) run before this, so restore wins.
+            main.post { if (generation == id && target.hasFocus()) scroller.scrollTo(0, state.scrollY) }
+        } }
+    }
+    /** Applies the pending navigation focus once the current screen has rendered. partial = content still arriving asynchronously. */
+    private fun screenReady(partial: Boolean = false) {
+        if (readyGeneration == generation) return
+        val nav = screenNav
+        if (partial && nav is Nav.Restore) { if (currentFocus?.isAttachedToWindow != true) ensureFocus(null); return }
+        readyGeneration = generation
+        val placeholder = loadingFocus; loadingFocus = null
+        // If the user moved focus themselves while the page loaded, leave it there.
+        if (placeholder != null && currentFocus !== placeholder && currentFocus?.isAttachedToWindow == true) return
+        val scroller = body.parent as? ScrollView
+        when (nav) {
+            Nav.Tab -> { scroller?.scrollTo(0, 0); ensureFocus(currentFocus?.takeIf { tabViews.values.contains(it) } ?: tabViews[currentTab]) }
+            Nav.Enter -> { scroller?.scrollTo(0, 0); ensureFocus(null) }
+            is Nav.Restore -> restore(nav.state)
+        }
+    }
+    private fun afterLayout(action: () -> Unit) {
+        body.viewTreeObserver.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() { body.viewTreeObserver.removeOnGlobalLayoutListener(this); if (!isDestroyed) action() }
+        })
+        body.requestLayout()
+    }
+    /** Re-renders the current screen keeping scroll and focus. */
+    private fun refreshInPlace(render: () -> Unit) { navMode = Nav.Restore(captureState()); render() }
+    private fun refreshHome() = refreshInPlace { renderHome() }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     private fun label(text: String, size: Float = 22f, muted: Boolean = false) = TextView(this).apply { this.text = text; textSize = size; setTextColor(if (muted) 0xFFB6B2C0.toInt() else Color.WHITE); setPadding(0, dp(6), 0, dp(8)) }
     private fun border(focused: Boolean) = GradientDrawable().apply { setColor(if (focused) 0xFF382039.toInt() else 0xFF1C1B24.toInt()); cornerRadius = dp(10).toFloat(); setStroke(dp(if (focused) 5 else 1), if (focused) pink else 0xFF47434E.toInt()) }
@@ -166,6 +267,8 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun reset(title: String): Int {
+        // Focus inside body is about to be destroyed: by default enter the new page, otherwise stay in the nav row.
+        screenNav = navMode ?: if (body.hasFocus()) Nav.Enter else Nav.Tab; navMode = null; loadingFocus = null; episodeRefresh = null
         generation++; searchRevision++; searchTask?.cancel(true); searchInput = null; searchUpdate?.let(main::removeCallbacks); body.removeAllViews(); banner = null; bannerArt = null; bannerCounter = null; bannerHeadline = null; bannerSummary = null
         updateTabs()
         pageHeader = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, 0, dp(8)) }
@@ -176,9 +279,21 @@ class MainActivity : ComponentActivity() {
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; clipChildren = false }; body.addView(content)
         return generation
     }
-    private fun <T> load(title: String, task: () -> T, done: (T) -> Unit) {
-        val id = reset(title); val spinner = label("Loading…", 18f, true); content.addView(spinner)
-        io.execute { val result = runCatching(task); main.post { if (generation == id && !isDestroyed) { content.removeView(spinner); result.fold(done) { error -> content.addView(label(friendlyError(error), 19f, true)); content.addView(button("Retry") { load(title, task, done) }) } } } }
+    private fun <T> load(title: String, task: () -> T, cacheKey: String? = null, done: (T) -> Unit) {
+        val restoring = navMode is Nav.Restore
+        val id = reset(title); val nav = screenNav
+        if (restoring && cacheKey != null && screenCache.containsKey(cacheKey)) {
+            @Suppress("UNCHECKED_CAST") done(screenCache[cacheKey] as T)
+            if (generation == id) screenReady()
+            return
+        }
+        val spinner = label("Loading…", 18f, true); content.addView(spinner)
+        // Hold focus on the current tab while loading (Fire OS may otherwise leave it null).
+        if (nav !is Nav.Tab || currentFocus?.isAttachedToWindow != true) loadingFocus = ensureFocus(tabViews[currentTab])
+        io.execute { val result = runCatching(task); main.post { if (generation == id && !isDestroyed) { content.removeView(spinner); result.fold({ value ->
+            if (cacheKey != null) screenCache[cacheKey] = value
+            done(value); if (generation == id) screenReady()
+        }) { error -> content.addView(label(friendlyError(error), 19f, true)); val retry = button("Retry") { navMode = nav; load(title, task, cacheKey, done) }; content.addView(retry); loadingFocus = null; retry.requestFocus() } } } }
     }
     private fun image(url: String, height: Int) = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; setBackgroundColor(0xFF24212A.toInt()); layoutParams = LinearLayout.LayoutParams(-1, dp(height)); contentDescription = null; Images.load(api, url, this) }
     private fun card(p: Programme, record: Progress? = null, action: () -> Unit): View = LinearLayout(this).apply {
@@ -223,7 +338,7 @@ class MainActivity : ComponentActivity() {
             repeat(columns - group.size) { line.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }; content.addView(line)
         }
     }
-    private fun home() { returnScreen = { home() }; if (homeFeed != null) renderHome() else load("Home", { api.home() }) { homeFeed = it; renderHome() } }
+    private fun home() { returnScreen = { home() }; if (homeFeed != null) renderHome() else load("Home", { api.home() }) { homeFeed = it; navMode = screenNav; renderHome() } }
     private fun updateBanner(retryFailed: Boolean = false) {
         val feed = homeFeed ?: return
         if (feed.features.isEmpty()) return
@@ -285,7 +400,7 @@ class MainActivity : ComponentActivity() {
             panel.setOnClickListener { openShow(feed.features[Math.floorMod(featureIndex, feed.features.size)].show) }
             updateBanner(); content.addView(panel)
         }
-        val history = store.history()
+        val history = store.history(); renderedHistory = history
         if (history.isNotEmpty()) {
             content.addView(label("Continue Watching", 24f))
             val line = LinearLayout(this)
@@ -294,13 +409,15 @@ class MainActivity : ComponentActivity() {
                 val view = card(target.copy(subtitle = (if (record.completed) "Up next · " else "Resume · ") + target.subtitle), record.takeUnless { it.completed }) {
                     if (record.completed && record.next == null) openShow(Programme(record.episode.showId, record.episode.title)) else episode(target, record.next, record)
                 }
-                view.setOnLongClickListener { AlertDialog.Builder(this).setMessage("Remove ${record.episode.title} from Continue Watching? You can also remove it from its episode details.").setPositiveButton("Remove") { _, _ -> store.remove(record.episode.id); renderHome() }.setNegativeButton("Cancel", null).show(); true }
+                view.tag = "cw:" + record.episode.id
+                view.setOnLongClickListener { AlertDialog.Builder(this).setMessage("Remove ${record.episode.title} from Continue Watching? You can also remove it from its episode details.").setPositiveButton("Remove") { _, _ -> store.remove(record.episode.id); refreshHome() }.setNegativeButton("Cancel", null).show(); true }
                 line.addView(view, LinearLayout.LayoutParams(dp(250), -2).apply { marginEnd = dp(16) })
             }
             content.addView(HorizontalScrollView(this).apply { addView(line) })
         }
         feed.rows.take(8).forEach { (title, shows) -> row(title, shows, ::openShow) }
         content.addView(button("Refresh Home") { homeFeed = null; home() })
+        screenReady()
     }
     private fun discoveryText(text: String, action: () -> Unit) = TextView(this).apply {
         this.text=text; textSize=19f; gravity=Gravity.CENTER_VERTICAL
@@ -356,6 +473,7 @@ class MainActivity : ComponentActivity() {
             } }
         }
         loadCategories()
+        screenReady()
     }
     private fun uhdCatalogue() {
         if(backStack.isEmpty()) backStack.add { browse() }
@@ -408,13 +526,14 @@ class MainActivity : ComponentActivity() {
             refreshCatalogue(status,false,::updateInPlace)
         }
         val ready=CatalogueIndex.peek()
-        if(ready!=null) { build(ready); return }
+        if(ready!=null) { build(ready); screenReady(); return }
         // First use: the catalogue is parsed off the main thread, then the screen fills in.
         countLabel.text="Loading programmes…"
         val id=generation
+        screenReady(partial = true)
         io.execute { val result=runCatching { catalogue }; main.post {
             if(isDestroyed || generation!=id || !itemsHost.isAttachedToWindow) return@post
-            result.fold(::build) { error -> countLabel.text=friendlyError(error) }
+            result.fold({ build(it); screenReady() }) { error -> countLabel.text=friendlyError(error); screenReady() }
         } }
     }
     private fun refreshCatalogue(status: TextView, force: Boolean, done: () -> Unit) {
@@ -562,6 +681,7 @@ class MainActivity : ComponentActivity() {
                         }
                         results.post { findByDesc(results)?.requestFocus() }
                     }
+                    screenReady()
                 }
             }
         }
@@ -578,11 +698,13 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(discoveryText("Refresh catalogue") { refreshCatalogue(status,true) { render() } })
         render();refreshCatalogue(status,false) { render() }
+        screenReady(partial = true)
     }
     private fun page(key: String, category: Boolean, number: Int) {
         if (backStack.isEmpty()) backStack.add { browse() }
         returnScreen = { page(key, category, number) }
-        load(key.replaceFirstChar(Char::uppercase), { api.page(key, category, number) }) { result ->
+        if (navMode !is Nav.Restore) navMode = Nav.Enter
+        load(key.replaceFirstChar(Char::uppercase), { api.page(key, category, number) }, "page:$category:$key:$number") { result ->
             fun pageBar() = LinearLayout(this).apply { if (number > 1) addView(button("‹ Previous") { page(key, category, number - 1) }); addView(label("  Page $number / ${result.totalPages}  ", 18f)); if (number < result.totalPages) addView(button("Next ›") { page(key, category, number + 1) }) }
             content.addView(pageBar())
             grid(result.shows, ::openShow)
@@ -592,6 +714,7 @@ class MainActivity : ComponentActivity() {
     private fun openShow(show: Programme) {
         val previousScreen = returnScreen
         backStack.add(previousScreen)
+        navMode = Nav.Enter
         load(show.title, { api.episodes(show) }) { episodes ->
             io.execute { runCatching { catalogue.discover(show,episodes) } }
             content.addView(label(show.summary, 19f, true))
@@ -619,6 +742,8 @@ class MainActivity : ComponentActivity() {
             val episodeHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             val groups = episodes.groupBy { it.series }
             fun showSeries(items: List<Programme>, page: Int = 1) {
+                // Re-run after playback so episode progress bars are current, keeping focus and scroll.
+                episodeRefresh = { val state = captureState(); showSeries(items, page); restore(state) }
                 episodeHost.removeAllViews()
                 val previous = content; content = episodeHost
                 fun seriesBar() = LinearLayout(this).apply { if (page > 1) addView(button("‹ Previous episodes") { showSeries(items, page - 1) }); if (page * 30 < items.size) addView(button("More episodes ›") { showSeries(items, page + 1) }) }
@@ -730,7 +855,7 @@ class MainActivity : ComponentActivity() {
                 if (doomed != p.id) store.remove(p.id)
                 Toast.makeText(this, "Removed from Continue Watching", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
-                if (currentTab == "Home" && backStack.isEmpty()) renderHome()
+                if (currentTab == "Home" && backStack.isEmpty()) refreshHome() else episodeRefresh?.invoke()
             }, LinearLayout.LayoutParams(-2, dp(48)).apply { marginStart = dp(16) })
         }
         actions.addView(secondaryRow)
@@ -759,7 +884,7 @@ class MainActivity : ComponentActivity() {
         playButton.requestFocus()
     }
     private fun play(p: Programme, next: Programme?, restart: Boolean) { startActivity(Intent(this, PlaybackActivity::class.java).putExtra("episode", p.json().toString()).putExtra("next", next?.json()?.toString()).putExtra("restart", restart)) }
-    private fun saved() { returnScreen = { saved() }; reset("Saved programmes"); val items = store.saved(); if (items.isEmpty()) content.addView(label("Save a programme from its episode page.", 20f, true)); grid(items, ::openShow) }
+    private fun saved() { returnScreen = { saved() }; reset("Saved programmes"); val items = store.saved(); if (items.isEmpty()) content.addView(label("Save a programme from its episode page.", 20f, true)); grid(items, ::openShow); screenReady() }
     private fun live(focusLast: Boolean = false) { returnScreen = { live() }; load("Live", { api.channels() }) { channels ->
         liveGeneration = generation; liveRefreshing = false
         val last = store.lastChannel()
@@ -922,7 +1047,7 @@ class MainActivity : ComponentActivity() {
         io.execute {
             val result=runCatching { DirectUhdSetup.enable(api,session) { message -> main.post { if(directSetup===session && !isDestroyed)dialog.setMessage(message) } } }
             main.post { if(directSetup===session && !isDestroyed) {
-                directSetup=null;setupProgress=null;dialog.dismiss();settings()
+                directSetup=null;setupProgress=null;dialog.dismiss();refreshInPlace { settings() }
                 val message=result.fold({ title -> "Connected. BBC returned a 4K HLG stream for $title." },{ error ->
                     if(error is java.util.concurrent.CancellationException) "Setup cancelled. Your existing setup has been kept."
                     else if(error is DirectUhdSetup.SetupError) error.message.orEmpty()
@@ -954,7 +1079,7 @@ class MainActivity : ComponentActivity() {
                 main.post { if (!isDestroyed) { backupProgress?.dismiss(); backupProgress = null; result.fold({ bytes -> saveBackupToDownloads(bytes) }, { Toast.makeText(this, "Unable to export this identity", Toast.LENGTH_LONG).show() }) } }
             } }
         })
-        if (api.vault.configured()) content.addView(discoveryText("Forget UHD identity") { AlertDialog.Builder(this).setMessage("Remove UHD setup from this app?").setPositiveButton("Forget") { _, _ -> api.vault.forget(); settings() }.setNegativeButton("Cancel", null).show() })
+        if (api.vault.configured()) content.addView(discoveryText("Forget UHD identity") { AlertDialog.Builder(this).setMessage("Remove UHD setup from this app?").setPositiveButton("Forget") { _, _ -> api.vault.forget(); refreshInPlace { settings() } }.setNegativeButton("Cancel", null).show() })
         if (android.os.Build.VERSION.SDK_INT >= 26) content.addView(label("TV home", 22f))
         if (android.os.Build.VERSION.SDK_INT >= 26) content.addView(discoveryText("Add live-channel cards to TV home") {
             val busy = Toast.makeText(this, "Updating live-channel cards…", Toast.LENGTH_SHORT); busy.show()
@@ -992,6 +1117,7 @@ class MainActivity : ComponentActivity() {
             }.setNegativeButton("Cancel", null).show()
         })
         content.addView(label("Independent BBC player · GPL-3.0-or-later", 17f, true))
+        screenReady()
     }
 }
 

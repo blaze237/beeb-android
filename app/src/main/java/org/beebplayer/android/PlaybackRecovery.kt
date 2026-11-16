@@ -21,6 +21,7 @@ internal fun playerRecovery(errorCode: Int, cause: Throwable?, attempts: Int): P
 }
 
 /** Network failures worth retrying silently: offline/timeouts/5xx. 4xx (blocked/expired) and decoder errors are not. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun isTransientNetworkError(errorCode: Int, cause: Throwable?): Boolean {
     var c = cause
     while (c != null) {
