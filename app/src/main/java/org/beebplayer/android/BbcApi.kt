@@ -103,12 +103,14 @@ class BbcApi(private val context: Context) {
     }
     private fun probeDebug(message: String) { if(BuildConfig.DEBUG) context.filesDir.resolve("uhd-probe-debug.txt").appendText(message+"\n") }
     private fun listing(version: String, set: String, selectorVersion: Int = 6) = get("https://open.live.bbc.co.uk/mediaselector/$selectorVersion/select/version/2.0/mediaset/$set/vpid/$version/format/xml")
-    private fun hd(version: String, live: Boolean = false): Stream {
+    // onListing receives each mediaselector listing hd() fetches so stream() can reuse it (captions) instead of re-requesting it.
+    private fun hd(version: String, live: Boolean = false, onListing: ((String) -> Unit)? = null): Stream {
         var last: Exception? = null
         var fallback: Variant? = null
         for (api in listOf(6, 5)) for (set in listOf("iptv-all", "pc")) {
             try {
                 val xml = listing(version, set, api)
+                onListing?.invoke(xml)
                 val masters = selector(xml, "video")
                 for (master in masters) {
                     try {
@@ -129,8 +131,8 @@ class BbcApi(private val context: Context) {
         fallback?.let { return Stream(it.url, version) }
         error(last?.message ?: "No compatible BBC stream returned")
     }
-    private fun uhd(p: Programme, client: OkHttpClient = vault.selectorClient()): Stream {
-        val versions = PlaybackVersions.available(episodeJson(p.id)).map { it.text("id") }
+    private fun uhd(p: Programme, client: OkHttpClient = vault.selectorClient(), details: JSONObject? = null): Stream {
+        val versions = PlaybackVersions.available(details ?: episodeJson(p.id)).map { it.text("id") }
         for (id in versions) {
             val response = runCatching { JSONObject(get("https://securegate.iplayer.bbc.co.uk/mediaselector/6/select/version/2.0/vpid/${Parsing.pid(id)}/format/json/mediaset/iptv-uhd/proto/https", client)) }.onFailure {
                 if(BuildConfig.DEBUG) probeDebug("Selector failed: "+it.javaClass.simpleName+" "+Regex("HTTP [0-9]{3}").find(it.message.orEmpty())?.value.orEmpty())
@@ -204,19 +206,30 @@ class BbcApi(private val context: Context) {
         }
         error("BBC did not return a verifiable 4K HLG stream. Your existing UHD setup has been kept. Please try again later.")
     }
+    /**
+     * Resolves a programme with as few sequential requests as possible:
+     * the episode JSON is fetched once (metadata, UHD versions and skips), and
+     * captions are fetched in the background while the video stream resolves,
+     * reusing the mediaselector listing hd() already downloaded when it can.
+     */
     fun stream(p: Programme, allowUhd: Boolean): Stream {
-        val fresh = episode(p.id)
-        var source = if (allowUhd && vault.configured()) runCatching { uhd(fresh) }.getOrNull() ?: hd(fresh.version) else hd(fresh.version)
-        val details = runCatching { episodeJson(p.id) }.getOrNull()
-        val v = details?.list("versions")?.firstOrNull { it.text("id") == source.version }
-        // Download optional captions before attaching them: caption network failures must not abort UHD.
-        val captions = runCatching {
-            val url = selector(listing(source.version, "iptv-all"), "captions").firstOrNull() ?: return@runCatching ""
-            val ttml = get(url); require(ttml.length < 4_000_000 && ttml.contains("<tt"))
-            val file = context.cacheDir.resolve("captions-${Parsing.pid(source.version)}.ttml"); file.writeText(ttml); file.toURI().toString()
-        }.getOrDefault("")
-        source = source.copy(caption = captions, skips = v?.let(Skip::parse).orEmpty())
-        return source
+        val details = episodeJson(p.id)
+        val fresh = Programme.episode(details)
+        CaptionPrefetch(::captionFile).use { captions ->
+            val source = if (allowUhd && vault.configured()) {
+                // Captions come from the HD listing; start them alongside the UHD attempt.
+                captions.start(fresh.version)
+                runCatching { uhd(fresh, details = details) }.getOrNull() ?: hd(fresh.version)
+            } else hd(fresh.version) { xml -> captions.start(fresh.version, xml) }
+            val v = details.list("versions").firstOrNull { it.text("id") == source.version }
+            return source.copy(caption = captions.result(source.version), skips = v?.let(Skip::parse).orEmpty())
+        }
+    }
+    // Optional captions: any failure here yields "" (via CaptionPrefetch) and never aborts playback.
+    private fun captionFile(version: String, listingXml: String?): String {
+        val url = selector(listingXml ?: listing(version, "iptv-all"), "captions").firstOrNull() ?: return ""
+        val ttml = get(url); require(ttml.length < 4_000_000 && ttml.contains("<tt"))
+        val file = context.cacheDir.resolve("captions-${Parsing.pid(version)}.ttml"); file.writeText(ttml); return file.toURI().toString()
     }
     fun live(id: String): Stream { require(id.matches(Regex("[a-z0-9_]+"))); return hd(id, true) }
 }
