@@ -146,6 +146,7 @@ class MainActivity : ComponentActivity() {
         navMode = Nav.Tab
         if (!handleLaunch(intent)) home()
         io.execute { LiveHomeChannels.refreshIfNeeded(this) }
+        SyncManager.install(this)
         io.execute { runCatching { catalogue } }
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleLaunch(intent) }
@@ -161,12 +162,16 @@ class MainActivity : ComponentActivity() {
             platformBack = android.window.OnBackInvokedCallback { navigateBack() }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, platformBack as android.window.OnBackInvokedCallback)
         }
+ SyncManager.listener = ::onSynced; SyncManager.request(this, minIntervalMs = 2 * 60_000L)
  main.postDelayed(rotate, 8000); main.postDelayed(liveRefresh, 60_000); if (::store.isInitialized && currentTab == "Home" && backStack.isEmpty() && homeFeed != null && store.history() != renderedHistory) refreshHome(); if (::store.isInitialized && episodePanel == null) episodeRefresh?.invoke(); if (::store.isInitialized && currentTab == "Live" && backStack.isEmpty() && liveGeneration == generation) { applyLive(liveChannels); if (System.currentTimeMillis() - liveLoadedAt > 60_000) refreshLive() } }
     override fun onPause() {
         if (android.os.Build.VERSION.SDK_INT >= 33) (platformBack as? android.window.OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         platformBack = null
+        if (SyncManager.listener == ::onSynced) SyncManager.listener = null
         main.removeCallbacks(rotate); main.removeCallbacks(liveRefresh); super.onPause() }
     override fun onDestroy() { directSetup?.cancel(); setupProgress?.dismiss(); episodePanel?.dismiss(); backupProgress?.dismiss(); generation++; searchRevision++; searchTask?.cancel(true); searchWorker.shutdownNow(); main.removeCallbacksAndMessages(null); io.shutdownNow(); super.onDestroy() }
+    // Overriding Activity.dispatchKeyEvent is public API; lint's RestrictedApi hit comes from ComponentActivity's androidx.core annotation.
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Up from page content into the nav row lands on the current tab, not whichever tab is geometrically nearest.
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
@@ -368,6 +373,7 @@ class MainActivity : ComponentActivity() {
             val stamp = runCatching { java.time.Instant.ofEpochMilli(api.homeCacheTime()).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm")) }.getOrDefault("an earlier visit")
             content.addView(label("You're offline. Showing saved Home from $stamp.", 17f, true))
         }
+        if (GitHubSync.configured && GitHubSync.status(this).needsReconnect) content.addView(label("Sync needs reconnecting. Open Settings to sign in to GitHub again.", 17f, true))
         if (!store.setupHintSeen()) {
             val hint = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1070,6 +1076,78 @@ class MainActivity : ComponentActivity() {
             } }
         }
     }
+    private var syncStatusLabel: TextView? = null
+    /** After a background sync: refresh what the user sees if this TV's data changed. */
+    private fun onSynced(changed: Boolean) {
+        if (isDestroyed) return
+        syncStatusLabel?.takeIf { it.isAttachedToWindow }?.text = syncStatusText()
+        if (!changed) return
+        if (currentTab == "Home" && backStack.isEmpty() && homeFeed != null && store.history() != renderedHistory) refreshHome()
+        if (episodePanel == null) episodeRefresh?.invoke()
+        if (currentTab == "Saved" && backStack.isEmpty()) saved()
+    }
+    private fun syncStatusText(): String {
+        val s = GitHubSync.status(this)
+        val time = if (s.lastSync > 0) java.time.Instant.ofEpochMilli(s.lastSync).atZone(java.time.ZoneId.systemDefault()).format(java.time.format.DateTimeFormatter.ofPattern("d MMM, HH:mm")) else ""
+        return when {
+            s.needsReconnect -> "⚠ Sync needs reconnecting. Sign in again to resume."
+            s.problem.isNotEmpty() -> "⚠ Last sync didn't finish: ${s.problem}" + (if (time.isNotEmpty()) " Last successful sync $time." else "")
+            time.isNotEmpty() -> "✓ Signed in as ${s.login} · last synced $time"
+            else -> "✓ Signed in as ${s.login} · syncing…"
+        }
+    }
+    private fun syncSettings() {
+        content.addView(label("Sync across TVs", 22f))
+        if (!GitHubSync.status(this).signedIn) {
+            syncStatusLabel = null
+            content.addView(label("Keep Continue Watching and Saved programmes in step on all your TVs. Beeb keeps them in a private gist in your own free GitHub account; nothing is stored anywhere else.", 17f, true))
+            content.addView(discoveryText("Sign in with GitHub") { githubSignIn() })
+            return
+        }
+        syncStatusLabel = label(syncStatusText(), 19f).also { content.addView(it) }
+        if (GitHubSync.status(this).needsReconnect) content.addView(discoveryText("Reconnect GitHub") { githubSignIn() })
+        content.addView(discoveryText("Sync now") { syncStatusLabel?.text = "Syncing…"; SyncManager.request(this) })
+        content.addView(discoveryText("Sign out of GitHub") {
+            AlertDialog.Builder(this).setTitle("Sign out of GitHub?").setMessage("This TV stops syncing. Its history and Saved programmes stay here, and your gist stays in your GitHub account. To remove Beeb's access completely, revoke it under GitHub Settings → Applications.")
+                .setPositiveButton("Sign out") { _, _ -> GitHubSync.signOut(this); settings() }.setNegativeButton("Cancel", null).show()
+        })
+    }
+    /** Device-flow sign-in: the TV shows a QR code and a short code; the user approves Beeb on their phone. */
+    private fun githubSignIn() {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val qr = ImageView(this).apply { setBackgroundColor(Color.WHITE); contentDescription = "QR code for github.com/login/device" }
+        val code = label("…", 36f).apply { setTypeface(Typeface.MONOSPACE, Typeface.BOLD); letterSpacing = .08f }
+        val status = label("Getting a sign-in code from GitHub…", 16f, true)
+        val steps = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(24), 0, 0, 0)
+            addView(label("1. On your phone, scan the QR code or go to github.com/login/device", 17f))
+            addView(label("2. Enter this code:", 17f)); addView(code)
+            addView(label("3. Approve Beeb. You can sign up for a free GitHub account there if you need one.", 17f))
+            addView(status)
+        }
+        val panel = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(24), dp(16), dp(24), dp(8)); addView(qr, LinearLayout.LayoutParams(dp(200), dp(200))); addView(steps, LinearLayout.LayoutParams(0, -2, 1f)) }
+        val dialog = AlertDialog.Builder(this).setTitle("Sign in with GitHub").setView(panel)
+            .setNegativeButton("Cancel") { _, _ -> cancelled.set(true) }.setOnCancelListener { cancelled.set(true) }.create()
+        dialog.show()
+        io.execute {
+            val result = runCatching {
+                val device = GitHubSync.requestDeviceCode()
+                main.post { if (!cancelled.get() && !isDestroyed) { qr.setImageBitmap(GitHubSync.qr(device.verificationUri, 512)); code.text = device.userCode; status.text = "Waiting for you to approve Beeb on GitHub…" } }
+                GitHubSync.completeSignIn(this, GitHubSync.awaitToken(device) { cancelled.get() || isDestroyed })
+            }
+            main.post {
+                if (cancelled.get() || isDestroyed) return@post
+                dialog.dismiss()
+                result.fold({ login ->
+                    Toast.makeText(this, "Signed in as $login. Syncing…", Toast.LENGTH_LONG).show()
+                    SyncManager.request(this)
+                    if (currentTab == "Settings") settings()
+                }, { error ->
+                    AlertDialog.Builder(this).setTitle("GitHub sign-in didn't finish").setMessage((error as? GitHubSync.SignInFailed)?.message ?: friendlyError(error)).setPositiveButton("OK", null).show()
+                })
+            }
+        }
+    }
     private fun settings() {
         returnScreen = { settings() }
         reset("Settings")
@@ -1110,6 +1188,7 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(captionRow)
         content.addView(discoveryText("Android caption appearance settings") { runCatching { startActivity(Intent(android.provider.Settings.ACTION_CAPTIONING_SETTINGS)) }.onFailure { Toast.makeText(this, "Caption settings are unavailable on this device", Toast.LENGTH_LONG).show() } })
+        if (GitHubSync.configured) syncSettings()
         content.addView(label("Your data", 22f))
         content.addView(discoveryText("Clear Continue Watching") {
             AlertDialog.Builder(this).setMessage("Remove everything from Continue Watching?").setPositiveButton("Clear") { _, _ ->

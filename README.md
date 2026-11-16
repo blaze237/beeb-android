@@ -28,6 +28,17 @@
 - Cards announce progress ("42% watched, 12:03 left") with progress bars; episode dialog shows Resume-with-time-left, Start over, Save and Remove actions plus a "more below" scroll cue.
 - Search bar, voice button, Live cards (progress, next-up title, last-watched marker) and Settings rows all share the same focus styling and accessible labels.
 
+**Sync across TVs (optional, GitHub)**
+- Settings → **Sign in with GitHub** shows a QR code and a short code. Approve Beeb on your phone; nothing is typed on the remote.
+- Continue Watching and Saved programmes are kept in a private (secret) gist named `beeb-sync.json` in your own GitHub account. Each episode keeps its newest progress; removals and unsaves stick across TVs. Syncs on launch/resume, after playback and a few seconds after a change.
+- The access token stays on the TV, encrypted with an Android Keystore key. Sign out in Settings; revoke Beeb fully under GitHub Settings → Applications. If access lapses, Settings and Home say "Sync needs reconnecting".
+- Not synced: UHD identity, recent searches, settings.
+
+**Enabling sync in a build:** sync is hidden unless the build has a GitHub OAuth app client ID (public, not a secret):
+1. On GitHub: Settings → Developer settings → OAuth Apps → **New OAuth App**. Any name (e.g. "Beeb"); homepage and callback URL can both be this repo's URL (the callback is unused).
+2. After registering, tick **Enable Device Flow** and save. Do not generate a client secret; it is not needed.
+3. Put the Client ID in `gradle.properties` as `beebGithubClientId=…`, or set `BEEB_GITHUB_CLIENT_ID` when building.
+
 The upstream README follows unchanged, apart from this section.
 
 ---

@@ -321,8 +321,10 @@ class PlaybackActivity : ComponentActivity() {
         }
         super.onStop()
     }
-    override fun onPause() { if (::player.isInitialized) { save(); player.pause() }; super.onPause() }
+    override fun onPause() { if (::player.isInitialized) { save(); player.pause() }; SyncManager.request(this, minIntervalMs = 30_000L); super.onPause() }
     override fun onDestroy() { alive = false; main.removeCallbacksAndMessages(null); io.shutdownNow(); captionManager.removeCaptioningChangeListener(captionListener); extras.dispose(); player.release(); super.onDestroy() }
+    // Overriding Activity.dispatchKeyEvent is public API; lint's RestrictedApi hit comes from ComponentActivity's androidx.core annotation.
+    @android.annotation.SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Activity-level handling: views lose focus when the controller hides
         // (Fire OS 7.1 drops DPAD keys with null focus before they reach views).

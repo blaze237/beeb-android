@@ -20,7 +20,7 @@ class BbcApi(private val context: Context) {
     val http: OkHttpClient get() = sharedHttp
     val vault = IdentityVault(context)
     companion object {
-        private val sharedHttp: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build() }
+        internal val sharedHttp: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build() }
         private const val CHANNEL_THREADS = 5
         private const val CHANNEL_TIMEOUT_MS = 30_000L
 
