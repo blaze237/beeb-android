@@ -100,7 +100,7 @@ class PlaybackActivity : ComponentActivity() {
         val root = object : FrameLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean = if (handlePlaybackKey(event)) true else super.dispatchKeyEvent(event)
         }.apply { setBackgroundColor(Color.BLACK) }
-        view = PlayerView(this).apply { player = this@PlaybackActivity.player; useController = true; controllerShowTimeoutMs = 1500; controllerAutoShow = true; setShowSubtitleButton(true); keepScreenOn = true }
+        view = PlayerView(this).apply { player = this@PlaybackActivity.player; useController = true; controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS; controllerAutoShow = true; setShowSubtitleButton(true); keepScreenOn = true }
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         extras = NativePlayerExtras(this, player, view, episode, intent.getStringExtra("title").orEmpty(), ::playNext)
         root.addView(extras, FrameLayout.LayoutParams(-1, -1))
@@ -265,12 +265,13 @@ class PlaybackActivity : ComponentActivity() {
     private fun playNext() {
         val upcoming = next ?: return
         save()
-        startActivity(android.content.Intent(this, PlaybackActivity::class.java).putExtra("episode", upcoming.json().toString()).putExtra("restart", true))
+        startActivity(android.content.Intent(this, PlaybackActivity::class.java).putExtra("episode", upcoming.json().toString()))
         finish()
     }
     private fun rewind(focusSeekBar: Boolean = false) {
         if (!player.isCurrentMediaItemSeekable) { if (focusSeekBar) extras.showOnSeekBar() else extras.show(); return }
         val previous = player.currentPosition
+        val captionsWereTemporary = temporaryUntil >= 0
         if (store.autoCaptions() && player.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSupported } && (temporaryUntil >= 0 || player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))) {
             if (temporaryUntil < 0) originalTextParameters = player.trackSelectionParameters
             temporaryUntil = maxOf(temporaryUntil, previous)
@@ -279,7 +280,7 @@ class PlaybackActivity : ComponentActivity() {
             settingTemporaryCaptions = false
         }
         if (player.isCurrentMediaItemSeekable) player.seekTo(maxOf(0, previous - 10_000))
-        if (focusSeekBar) extras.showOnSeekBar() else extras.show(); if (temporaryUntil >= 0) extras.replayNotice()
+        if (focusSeekBar) extras.showOnSeekBar() else extras.show(); if (temporaryUntil >= 0) extras.replayNotice(announce = !captionsWereTemporary)
     }
     private fun restoreCaptions() { settingTemporaryCaptions = true; originalTextParameters?.let { player.trackSelectionParameters = it }; originalTextParameters = null; temporaryUntil = -1; settingTemporaryCaptions = false; extras.dismissTransientNotice() }
     private fun save() { if (stoppedPosition >= 0) return; episode?.let { store.update(it, next, player.currentPosition, player.duration) } }

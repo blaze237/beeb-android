@@ -51,6 +51,15 @@ class LocalStore(context: Context) {
     fun clearSaved() { prefs.edit().remove("saved").apply() }
 }
 
+/**
+ * What the Home Continue Watching row shows: unfinished episodes, plus "Up next" for finished ones that have a
+ * next episode and were watched in the last [UP_NEXT_DAYS] days. Finished shows with nothing next drop off the
+ * row (the record stays, so history/Remove still work).
+ */
+internal const val UP_NEXT_DAYS = 14L
+internal fun continueWatching(history: List<Progress>, now: Long): List<Progress> =
+    history.filter { !it.completed || it.next != null && now - it.updated <= UP_NEXT_DAYS * 24 * 60 * 60_000L }
+
 /** True when the episode has any Continue Watching record (resumable or completed Up next). */
 internal fun hasHistoryRecord(history: List<Progress>, episodeId: String) =
     history.any { it.episode.id == episodeId }

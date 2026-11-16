@@ -167,6 +167,17 @@ class MainActivity : ComponentActivity() {
         platformBack = null
         main.removeCallbacks(rotate); main.removeCallbacks(liveRefresh); super.onPause() }
     override fun onDestroy() { directSetup?.cancel(); setupProgress?.dismiss(); episodePanel?.dismiss(); backupProgress?.dismiss(); generation++; searchRevision++; searchTask?.cancel(true); searchWorker.shutdownNow(); main.removeCallbacksAndMessages(null); io.shutdownNow(); super.onDestroy() }
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Up from page content into the nav row lands on the current tab, not whichever tab is geometrically nearest.
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+            val from = currentFocus; val tab = tabViews[currentTab]
+            if (from != null && tab != null && from !in tabViews.values) {
+                val next = from.focusSearch(View.FOCUS_UP)
+                if (next != null && next !== tab && next in tabViews.values) { tab.requestFocus(); return true }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
     private fun navigateBack() {
         val homeTab = tabViews["Home"]
         when {
@@ -400,7 +411,7 @@ class MainActivity : ComponentActivity() {
             panel.setOnClickListener { openShow(feed.features[Math.floorMod(featureIndex, feed.features.size)].show) }
             updateBanner(); content.addView(panel)
         }
-        val history = store.history(); renderedHistory = history
+        renderedHistory = store.history(); val history = continueWatching(renderedHistory.orEmpty(), System.currentTimeMillis())
         if (history.isNotEmpty()) {
             content.addView(label("Continue Watching", 24f))
             val line = LinearLayout(this)
@@ -800,9 +811,11 @@ class MainActivity : ComponentActivity() {
             background = GradientDrawable().apply { setColor(0xFF201F27.toInt()); cornerRadius = dp(24).toFloat() }
             clipToOutline = true
         }
-        val dialogArt = image(p.image, 390)
+        // Card art is 640x360; the dialog panel is far larger, so ask for the 1280x720 recipe of the same image.
+        val dialogImage = p.image.replace("/640x360/", "/1280x720/")
+        val dialogArt = image(dialogImage, 390)
         surface.addView(dialogArt, LinearLayout.LayoutParams(0, -1, .40f))
-        Images.reload(api, p.image, dialogArt)
+        Images.reload(api, dialogImage, dialogArt)
         val info = RelativeLayout(this).apply { setPadding(dp(30), dp(24), dp(30), dp(24)); clipChildren = true; clipToPadding = true }
         val header = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; id=View.generateViewId() }
         header.addView(label(p.title, 14f, true).apply { setTextColor(pink); letterSpacing = .08f; maxLines=1; ellipsize=android.text.TextUtils.TruncateAt.END })

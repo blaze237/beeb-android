@@ -98,7 +98,7 @@ This is not a Play Store release. Updates must be signed with the same Android k
 ## Controls
 
 - On the focused homepage banner, Left/Right changes the featured programme; OK opens it. Artwork uses a taller frame, capped to fit the TV screen.
-- Playback controls fade after 1.5 seconds during playback.
+- Playback controls fade after 4 seconds during playback. Left/Right on the focused seek bar moves 10 seconds.
 - D-pad: move focus. Centre/OK: select. Back: return to the previous page or leave playback.
 - Playback uses Media3's default controls, timeline, settings and subtitle interface.
 - The small quality badge reports received resolution and HDR/HLG. Programme metadata shows title, episode, length, broadcast date and description where supplied. Select the metadata for the full description.

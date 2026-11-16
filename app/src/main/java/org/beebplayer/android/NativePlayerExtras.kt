@@ -19,6 +19,11 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/** Controls stay up long enough to read the seek bar and press a skip button again. */
+internal const val CONTROLS_TIMEOUT_MS = 4000
+/** Left/Right on the focused seek bar moves a fixed 10s, matching a skip with the controls hidden (Media3 default is 5% of the duration). */
+internal const val SEEK_BAR_STEP_MS = 10_000L
+
 /** Supplementary metadata and consistent pink selection styling over the standard Media3 transport UI. */
 @OptIn(UnstableApi::class)
 class NativePlayerExtras(context: Context, private val player: ExoPlayer, private val playerView: PlayerView,
@@ -140,7 +145,7 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
         return true
     }
     fun hide() = playerView.hideController()
-    fun scheduleHide() { if (player.isPlaying && dialog == null) playerView.controllerShowTimeoutMs = 1500 }
+    fun scheduleHide() { if (player.isPlaying && dialog == null) playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS }
     fun ready() { if (!firstFrame) { firstFrame = true; show() } }
     fun update(marker: Skip? = activeSkip, upcoming: Programme? = nextEpisode) {
         val previousSkip = activeSkip
@@ -169,7 +174,7 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     fun onPlaying() {
         if (!ended) return
         ended = false; endOfferShown = false
-        playerView.controllerShowTimeoutMs = 1500
+        playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
     }
     private fun offerUpNext(upcoming: Programme) {
         playerView.showController(); styleController()
@@ -191,9 +196,10 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
             target.animate().scaleX(1f).scaleY(1f).setDuration(150).start()
         }.start()
     }
-    fun replayNotice() { Toast.makeText(context, "Rewound 10 seconds · captions temporarily on", Toast.LENGTH_SHORT).show(); captionBadge.visibility = VISIBLE }
+    /** [announce] only on the rewind that turns temporary captions on; later rewinds rely on the persistent badge. */
+    fun replayNotice(announce: Boolean = true) { if (announce) Toast.makeText(context, "Rewound 10 seconds · captions temporarily on", Toast.LENGTH_SHORT).show(); captionBadge.visibility = VISIBLE }
     fun dismissTransientNotice() { captionBadge.visibility = GONE }
-    private fun present(d: Dialog) { dialog?.dismiss(); dialog = d; playerView.controllerShowTimeoutMs = 0; show(false); d.setOnDismissListener { dialog = null; playerView.controllerShowTimeoutMs = 1500; show() }; d.show() }
+    private fun present(d: Dialog) { dialog?.dismiss(); dialog = d; playerView.controllerShowTimeoutMs = 0; show(false); d.setOnDismissListener { dialog = null; playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS; show() }; d.show() }
     private fun detailsDialog() {
         val info = listOfNotNull(episode?.subtitle?.takeIf { it.isNotBlank() }, episode?.duration?.takeIf { it.isNotBlank() }?.let { "Length: $it" }, broadcastDate(episode?.date.orEmpty()).takeIf { it.isNotBlank() }?.let { "Broadcast: $it" }, episode?.summary?.takeIf { it.isNotBlank() }).joinToString("\n\n")
         present(AlertDialog.Builder(context).setTitle(episode?.title ?: "Programme details").setMessage(info.ifBlank { "Programme information is unavailable." }).setPositiveButton("Close", null).create())
@@ -214,7 +220,7 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     private fun styleController() {
         runCatching {
             val progress = playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)
-            (progress as? androidx.media3.ui.DefaultTimeBar)?.let { bar -> bar.setPlayedColor(pink); bar.setScrubberColor(pink) }
+            (progress as? androidx.media3.ui.DefaultTimeBar)?.let { bar -> bar.setPlayedColor(pink); bar.setScrubberColor(pink); bar.setKeyTimeIncrement(SEEK_BAR_STEP_MS) }
         }
         styleButtons(playerView)
         wireTransportFocus()
