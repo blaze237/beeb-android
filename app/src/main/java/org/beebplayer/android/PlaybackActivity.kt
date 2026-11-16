@@ -66,6 +66,8 @@ class PlaybackActivity : ComponentActivity() {
     private var captionSamples = 0
     private var playerFailure = ""
     private var failureDetail = ""
+    private var autoRetries = 0
+    private val autoRetry = Runnable { if (alive) { if (episode == null) player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true } }
     private var currentSkip: Skip? = null
     private var lastSave = 0L
     private val tick = object : Runnable {
@@ -99,7 +101,7 @@ class PlaybackActivity : ComponentActivity() {
         status = text("Finding the best available stream…", 20f).apply { setBackgroundColor(0xCC101016.toInt()); maxWidth = dp(650) }
         root.addView(status, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         errorText = text("", 19f).apply { maxWidth = dp(650); gravity = Gravity.CENTER }
-        retryButton = button("Retry") { retryAction?.invoke() }
+        retryButton = button("Retry") { autoRetries = 0; retryAction?.invoke() }
         errorCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setBackgroundColor(0xCC101016.toInt()); setPadding(dp(24), dp(20), dp(24), dp(20))
@@ -108,7 +110,7 @@ class PlaybackActivity : ComponentActivity() {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
                 setPadding(0, dp(12), 0, 0)
                 addView(retryButton, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(12) })
-                addView(button("Back") { finish() })
+                addView(button("Back") { cancelAutoRetry(); finish() })
             })
             visibility = View.GONE
         }
@@ -131,7 +133,7 @@ class PlaybackActivity : ComponentActivity() {
                 if (state == Player.STATE_ENDED) { episode?.let { store.update(it, next, player.duration, player.duration, true) }; extras.onEnded(next) }
                 diagnostic("state-$state")
             }
-            override fun onIsPlayingChanged(isPlaying: Boolean) { extras.update(); if (isPlaying) extras.scheduleHide() else if (player.playbackState == Player.STATE_READY) extras.show() }
+            override fun onIsPlayingChanged(isPlaying: Boolean) { if (isPlaying) autoRetries = 0; extras.update(); if (isPlaying) extras.scheduleHide() else if (player.playbackState == Player.STATE_READY) extras.show() }
             override fun onVideoSizeChanged(videoSize: VideoSize) { badge(); diagnostic("video") }
             override fun onTracksChanged(tracks: Tracks) { badge(); diagnostic("tracks") }
             override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) { if (cueGroup.cues.isNotEmpty()) captionSamples++; diagnostic("captions") }
@@ -141,7 +143,10 @@ class PlaybackActivity : ComponentActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 playerFailure = error.errorCodeName
                 failureDetail = (error.cause as? androidx.media3.exoplayer.ExoTimeoutException)?.let { "timeout operation ${it.timeoutOperation}" } ?: error.cause?.javaClass?.simpleName.orEmpty()
-                if (source?.uhd == true && !fallback && episode != null) { fallback = true; resume = player.currentPosition; resolve(false) }
+                val recovery = playerRecovery(error.errorCode, error.cause, autoRetries)
+                if (recovery == PlayerRecovery.REJOIN_LIVE_EDGE) { player.seekToDefaultPosition(); player.prepare() }
+                else if (source?.uhd == true && !fallback && episode != null) { fallback = true; resume = player.currentPosition; resolve(false) }
+                else if (recovery == PlayerRecovery.AUTO_RETRY) scheduleAutoRetry()
                 else { showError(friendlyPlayerError(error)) { retryPlayback() } }
                 diagnostic("error-${error.errorCodeName}")
             }
@@ -177,7 +182,15 @@ class PlaybackActivity : ComponentActivity() {
         extras.show()
         retryButton.requestFocus()
     }
-    private fun hideError() { retryAction = null; if (::errorCard.isInitialized) errorCard.visibility = View.GONE }
+    /** Silent retry with backoff; VOD keeps its position across prepare(), live rejoins the live edge. */
+    private fun scheduleAutoRetry() {
+        cancelAutoRetry()
+        hideError()
+        status.text = "Reconnecting…"; status.visibility = View.VISIBLE
+        main.postDelayed(autoRetry, autoRetryDelayMs(autoRetries++))
+    }
+    private fun cancelAutoRetry() { main.removeCallbacks(autoRetry) }
+    private fun hideError() { cancelAutoRetry(); retryAction = null; if (::errorCard.isInitialized) errorCard.visibility = View.GONE }
     private fun retryPlayback() { val current = source; if (current != null) prepare(current) else resolve(lastAllowUhd) }
     private fun friendlyPlayerError(error: PlaybackException): String {
         var cause: Throwable? = error.cause
