@@ -81,8 +81,15 @@ class MainActivity : ComponentActivity() {
     private var bannerSummary: TextView? = null
     private var returnScreen: () -> Unit = { home() }
     private val rotate = object : Runnable { override fun run() { if (currentTab == "Home" && backStack.isEmpty() && body.findFocus() == null) { featureIndex++; updateBanner() }; main.postDelayed(this, 8000) } }
-    private val liveRefresh = object : Runnable { override fun run() { if (currentTab == "Live" && backStack.isEmpty()) live(); main.postDelayed(this, 60_000) } }
+    private val liveRefresh = object : Runnable { override fun run() { if (currentTab == "Live" && backStack.isEmpty()) refreshLive(); main.postDelayed(this, 60_000) } }
     private var liveLoadedAt = 0L
+    // State of the Live grid currently on screen; only valid while liveGeneration == generation.
+    private var liveGeneration = -1
+    private var liveChannels: List<Channel> = emptyList()
+    private val liveCards = mutableMapOf<String, LiveCardViews>()
+    private var liveUpdated: TextView? = null
+    private var liveRefreshing = false
+    private class LiveCardViews(val root: LinearLayout, val art: ImageView, val now: TextView, val progress: ProgressBar, val next: TextView, val last: TextView) { var channel: Channel? = null }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,7 +136,7 @@ class MainActivity : ComponentActivity() {
             platformBack = android.window.OnBackInvokedCallback { navigateBack() }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, platformBack as android.window.OnBackInvokedCallback)
         }
- main.postDelayed(rotate, 8000); main.postDelayed(liveRefresh, 60_000); if (::store.isInitialized && currentTab == "Home" && backStack.isEmpty() && homeFeed != null) renderHome(); if (::store.isInitialized && currentTab == "Live" && backStack.isEmpty() && liveLoadedAt > 0 && System.currentTimeMillis() - liveLoadedAt > 60_000) live(focusLast = true) }
+ main.postDelayed(rotate, 8000); main.postDelayed(liveRefresh, 60_000); if (::store.isInitialized && currentTab == "Home" && backStack.isEmpty() && homeFeed != null) renderHome(); if (::store.isInitialized && currentTab == "Live" && backStack.isEmpty() && liveGeneration == generation) { applyLive(liveChannels); if (System.currentTimeMillis() - liveLoadedAt > 60_000) refreshLive() } }
     override fun onPause() {
         if (android.os.Build.VERSION.SDK_INT >= 33) (platformBack as? android.window.OnBackInvokedCallback)?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         platformBack = null
@@ -735,41 +742,111 @@ class MainActivity : ComponentActivity() {
     private fun play(p: Programme, next: Programme?, restart: Boolean) { startActivity(Intent(this, PlaybackActivity::class.java).putExtra("episode", p.json().toString()).putExtra("next", next?.json()?.toString()).putExtra("restart", restart)) }
     private fun saved() { returnScreen = { saved() }; reset("Saved programmes"); val items = store.saved(); if (items.isEmpty()) content.addView(label("Save a programme from its episode page.", 20f, true)); grid(items, ::openShow) }
     private fun live(focusLast: Boolean = false) { returnScreen = { live() }; load("Live", { api.channels() }) { channels ->
-        liveLoadedAt = System.currentTimeMillis()
+        liveGeneration = generation; liveRefreshing = false
         val last = store.lastChannel()
-        liveGrid(channels, last) { c -> store.lastChannel(c.id); startActivity(Intent(this, PlaybackActivity::class.java).putExtra("channel", c.id).putExtra("title", c.title + " · " + c.name)) }
-        content.addView(label("Updated " + java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")), 15f, true))
+        buildLive(channels, last)
         if (focusLast) content.post { content.findViewWithTag<View>("live:" + last.ifEmpty { channels.firstOrNull()?.id })?.requestFocus() }
     } }
-    private fun liveCard(c: Channel, lastWatched: Boolean, action: () -> Unit): View = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)); tag = "live:" + c.id
-        isFocusable = true; isFocusableInTouchMode = true
-        contentDescription = c.name + ". Now: " + c.title + (c.progress?.let { ", ${(it * 100).toInt()}% through" } ?: "") + (if (c.nextTitle.isNotEmpty()) ". Next: ${c.nextTitle}" else "") + (if (lastWatched) ". Last watched" else "")
-        val art = image(c.image, 140).apply {
+    private fun liveClock(at: Long) = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault()).toLocalTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+    private fun openLive(c: Channel) { store.lastChannel(c.id); startActivity(Intent(this, PlaybackActivity::class.java).putExtra("channel", c.id).putExtra("title", c.title + " · " + c.name)) }
+    /** Builds the Live grid into the (already reset or cleared) content area. */
+    private fun buildLive(channels: List<Channel>, last: String) {
+        liveLoadedAt = System.currentTimeMillis(); liveChannels = channels; liveCards.clear()
+        liveGrid(channels, last, ::openLive)
+        liveUpdated = label("Updated " + liveClock(liveLoadedAt), 15f, true).also { content.addView(it) }
+    }
+    /** Background refresh: fetches channels off the UI thread and updates the existing grid with no Loading state. */
+    private fun refreshLive() {
+        if (liveGeneration != generation || liveRefreshing || isDestroyed) return
+        val id = generation; liveRefreshing = true
+        try {
+            io.execute { val result = runCatching { api.channels() }; main.post {
+                // The user navigated away (or the tab was re-entered) while fetching: drop the result.
+                // (live() clears liveRefreshing itself when it builds a new grid.)
+                if (generation != id) return@post
+                liveRefreshing = false
+                if (liveGeneration != id || isDestroyed || currentTab != "Live" || backStack.isNotEmpty()) return@post
+                result.fold({ channels -> applyLive(channels, fetched = true) }) {
+                    liveUpdated?.text = "Updated " + liveClock(liveLoadedAt) + " · refresh failed, will retry"
+                }
+            } }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { liveRefreshing = false }
+    }
+    /** Updates the Live cards in place; rebuilds only when the channel set/order changed, then restores focus and scroll. */
+    private fun applyLive(channels: List<Channel>, fetched: Boolean = false) {
+        val last = store.lastChannel()
+        if (channels.map { it.id } == liveChannels.map { it.id } && channels.all { liveCards.containsKey(it.id) }) {
+            if (fetched) liveLoadedAt = System.currentTimeMillis()
+            liveChannels = channels
+            channels.forEach { c -> liveCards[c.id]?.let { bindLiveCard(it, c, last.isNotEmpty() && c.id == last) } }
+            liveUpdated?.text = "Updated " + liveClock(liveLoadedAt)
+            return
+        }
+        val scroll = body.parent as? ScrollView
+        val scrollY = scroll?.scrollY ?: 0
+        var focused: View? = content.findFocus()
+        while (focused != null && focused !== content && (focused.tag as? String)?.startsWith("live:") != true) focused = focused.parent as? View
+        val focusTag = (focused?.tag as? String)?.takeIf { it.startsWith("live:") }
+        content.removeAllViews()
+        buildLive(channels, last)
+        val id = generation
+        content.post {
+            if (generation != id || liveGeneration != id) return@post
+            scroll?.scrollTo(0, scrollY)
+            if (focusTag != null) (content.findViewWithTag<View>(focusTag) ?: channels.firstOrNull()?.let { content.findViewWithTag<View>("live:" + it.id) })?.requestFocus()
+        }
+    }
+    private fun liveCard(c: Channel, lastWatched: Boolean, onSelect: (Channel) -> Unit): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)); tag = "live:" + c.id
+            isFocusable = true; isFocusableInTouchMode = true
+        }
+        val art = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP; layoutParams = LinearLayout.LayoutParams(-1, dp(140)); contentDescription = null
             background = GradientDrawable().apply { setColor(0xFF24212A.toInt()); cornerRadius = dp(8).toFloat() }
             clipToOutline = true
         }
-        addView(art)
-        addView(label(c.name, 18f).apply { maxLines = 1; setTypeface(null, Typeface.BOLD); setPadding(dp(2), dp(10), dp(2), 0) })
-        val now = label(c.title, 16f).apply { maxLines = 2; minLines = 2; setPadding(dp(2), dp(2), dp(2), 0) }
-        addView(now)
-        c.progress?.let { addView(ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progress = (it * 1000).toInt(); progressTintList = android.content.res.ColorStateList.valueOf(pink) }, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(6) }) }
-        if (c.nextTitle.isNotEmpty()) addView(label("Next: " + c.nextTitle, 14f, true).apply { maxLines = 1; setPadding(dp(2), dp(4), dp(2), 0) })
-        if (lastWatched) addView(label("● Last watched", 13f).apply { setTextColor(pink); setPadding(dp(2), dp(4), dp(2), 0) })
-        setOnFocusChangeListener { _, on ->
-            if (on) Images.retry(api, c.image, art)
+        card.addView(art)
+        card.addView(label(c.name, 18f).apply { maxLines = 1; setTypeface(null, Typeface.BOLD); setPadding(dp(2), dp(10), dp(2), 0) })
+        val now = label("", 16f).apply { maxLines = 2; minLines = 2; setPadding(dp(2), dp(2), dp(2), 0) }
+        card.addView(now)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(pink) }
+        card.addView(progress, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(6) })
+        val next = label("", 14f, true).apply { maxLines = 1; setPadding(dp(2), dp(4), dp(2), 0) }
+        card.addView(next)
+        val last = label("● Last watched", 13f).apply { setTextColor(pink); setPadding(dp(2), dp(4), dp(2), 0) }
+        card.addView(last)
+        val views = LiveCardViews(card, art, now, progress, next, last)
+        card.setOnFocusChangeListener { _, on ->
+            if (on) views.channel?.let { Images.retry(api, it.image, art) }
             art.foreground = if (on) GradientDrawable().apply { setColor(Color.TRANSPARENT); cornerRadius = dp(8).toFloat(); setStroke(dp(5), pink) } else null
             now.setTextColor(if (on) Color.WHITE else 0xFFCDCCD4.toInt())
-            animate().scaleX(if (on) 1.025f else 1f).scaleY(if (on) 1.025f else 1f).setDuration(120).start()
+            card.animate().scaleX(if (on) 1.025f else 1f).scaleY(if (on) 1.025f else 1f).setDuration(120).start()
         }
-        setOnClickListener { action() }
+        // Reads the card's current channel so in-place refreshes keep the click target up to date.
+        card.setOnClickListener { views.channel?.let(onSelect) }
+        liveCards[c.id] = views
+        bindLiveCard(views, c, lastWatched)
+        return card
+    }
+    /** Fills or refreshes a Live card's changing parts; artwork is only reloaded when its URL changes. */
+    private fun bindLiveCard(v: LiveCardViews, c: Channel, lastWatched: Boolean) {
+        val previous = v.channel; v.channel = c
+        v.root.contentDescription = c.name + ". Now: " + c.title + (c.progress?.let { ", ${(it * 100).toInt()}% through" } ?: "") + (if (c.nextTitle.isNotEmpty()) ". Next: ${c.nextTitle}" else "") + (if (lastWatched) ". Last watched" else "")
+        if (previous == null || previous.image != c.image) Images.load(api, c.image, v.art)
+        if (v.now.text.toString() != c.title) v.now.text = c.title
+        v.progress.visibility = if (c.progress != null) View.VISIBLE else View.GONE
+        c.progress?.let { v.progress.progress = (it * 1000).toInt() }
+        v.next.visibility = if (c.nextTitle.isNotEmpty()) View.VISIBLE else View.GONE
+        if (c.nextTitle.isNotEmpty()) v.next.text = "Next: " + c.nextTitle
+        v.last.visibility = if (lastWatched) View.VISIBLE else View.GONE
     }
     private fun liveGrid(channels: List<Channel>, last: String, onSelect: (Channel) -> Unit) {
         val available = resources.displayMetrics.widthPixels / resources.displayMetrics.density - 116
         val columns = maxOf(2, (available / 265).toInt())
         channels.chunked(columns).forEach { group ->
             val line = LinearLayout(this)
-            group.forEach { c -> line.addView(liveCard(c, last.isNotEmpty() && c.id == last) { onSelect(c) }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(4), dp(4), dp(10), dp(12)) }) }
+            group.forEach { c -> line.addView(liveCard(c, last.isNotEmpty() && c.id == last, onSelect), LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(4), dp(4), dp(10), dp(12)) }) }
             repeat(columns - group.size) { line.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }; content.addView(line)
         }
     }
