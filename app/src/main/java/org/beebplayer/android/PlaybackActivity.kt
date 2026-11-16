@@ -70,6 +70,10 @@ class PlaybackActivity : ComponentActivity() {
     private val autoRetry = Runnable { if (alive) { if (episode == null) player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true } }
     private var currentSkip: Skip? = null
     private var lastSave = 0L
+    // Background lifecycle: the player's media is cleared in onStop (freeing the decoder and buffers) and re-prepared in onStart.
+    private var foreground = false
+    private var restoreOnStart = false
+    private var stoppedPosition = -1L // >= 0 while the media is cleared; the position to resume from
     private val tick = object : Runnable {
         override fun run() {
             if (!alive) { return }
@@ -216,6 +220,8 @@ class PlaybackActivity : ComponentActivity() {
         }
     }
     private fun prepare(stream: Stream) {
+        // A lookup that finishes while backgrounded must not start decoding (or audio) behind another app.
+        if (!foreground) { source = stream; restoreOnStart = true; if (stoppedPosition < 0) stoppedPosition = resume; return }
         playerFailure = ""
         hideError()
         source = stream
@@ -274,8 +280,43 @@ class PlaybackActivity : ComponentActivity() {
         if (focusSeekBar) extras.showOnSeekBar() else extras.show(); if (temporaryUntil >= 0) extras.replayNotice()
     }
     private fun restoreCaptions() { settingTemporaryCaptions = true; originalTextParameters?.let { player.trackSelectionParameters = it }; originalTextParameters = null; temporaryUntil = -1; settingTemporaryCaptions = false; extras.dismissTransientNotice() }
-    private fun save() { episode?.let { store.update(it, next, player.currentPosition, player.duration) } }
-    override fun onSaveInstanceState(outState: Bundle) { outState.putLong("position", player.currentPosition); super.onSaveInstanceState(outState) }
+    private fun save() { if (stoppedPosition >= 0) return; episode?.let { store.update(it, next, player.currentPosition, player.duration) } }
+    override fun onSaveInstanceState(outState: Bundle) { outState.putLong("position", if (stoppedPosition >= 0) stoppedPosition else player.currentPosition); super.onSaveInstanceState(outState) }
+    override fun onStart() {
+        super.onStart()
+        foreground = true
+        if (!::player.isInitialized) return
+        main.removeCallbacks(tick); main.post(tick)
+        val stream = source
+        if (restoreOnStart && stream != null) {
+            restoreOnStart = false
+            resume = stoppedPosition.coerceAtLeast(0)
+            stoppedPosition = -1
+            // prepare() re-derives caption tracks from system settings; keep the viewer's in-session choice instead.
+            val captions = player.trackSelectionParameters
+            prepare(stream)
+            // Return paused with the controller showing, matching onPause; live re-joins the live edge in prepare().
+            player.playWhenReady = false
+            settingTemporaryCaptions = true; player.trackSelectionParameters = captions; settingTemporaryCaptions = false
+        }
+    }
+    override fun onStop() {
+        foreground = false
+        if (::player.isInitialized) {
+            main.removeCallbacks(tick)
+            val state = player.playbackState
+            // Media3 guidance (API 24+): free the codec and buffers when no longer visible. Only an active
+            // stream is stopped; errors (already idle) and ended playback keep their on-screen state.
+            if (!isFinishing && source != null && stoppedPosition < 0 && (state == Player.STATE_BUFFERING || state == Player.STATE_READY)) {
+                save()
+                if (temporaryUntil >= 0) restoreCaptions()
+                stoppedPosition = player.currentPosition
+                restoreOnStart = true
+                player.stop(); player.clearMediaItems()
+            }
+        }
+        super.onStop()
+    }
     override fun onPause() { if (::player.isInitialized) { save(); player.pause() }; super.onPause() }
     override fun onDestroy() { alive = false; main.removeCallbacksAndMessages(null); io.shutdownNow(); captionManager.removeCaptioningChangeListener(captionListener); extras.dispose(); player.release(); super.onDestroy() }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
