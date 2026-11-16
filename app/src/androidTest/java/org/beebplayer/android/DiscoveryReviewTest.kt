@@ -17,7 +17,7 @@ import java.io.File
 class DiscoveryReviewTest {
  @Test fun fullCatalogueSearchUhdAndNativeKeyboard() {
   val ins=InstrumentationRegistry.getInstrumentation();val context=ins.targetContext
-  val index=CatalogueIndex(context,BbcApi(context))
+  val index=CatalogueIndex.get(context)
   assertTrue(index.allUhd().size>=90)
   assertTrue(index.search("vIgIl").any { it.title.equals("Vigil",true) })
   assertTrue(index.search("EastEnders").isNotEmpty())

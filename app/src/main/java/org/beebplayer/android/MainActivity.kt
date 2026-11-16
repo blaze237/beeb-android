@@ -46,7 +46,8 @@ class MainActivity : ComponentActivity() {
     private var searchTask: java.util.concurrent.Future<*>? = null
     private var searchRevision = 0
     private var refreshingCatalogue = false
-    private val catalogue by lazy { CatalogueIndex(this, api) }
+    /** Loads the shared index on first use (parses multi-MB JSON): only touch from background threads. */
+    private val catalogue: CatalogueIndex get() = CatalogueIndex.get(this)
     private val voiceSearch = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val query = result.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
         if (result.resultCode == RESULT_OK && !query.isNullOrBlank()) {
@@ -115,6 +116,7 @@ class MainActivity : ComponentActivity() {
         scroll.addView(body); root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(24) }); setContentView(root)
         if (!handleLaunch(intent)) home()
         io.execute { LiveHomeChannels.refreshIfNeeded(this) }
+        io.execute { runCatching { catalogue } }
     }
     override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); handleLaunch(intent) }
     private fun handleLaunch(incoming: Intent): Boolean {
@@ -354,53 +356,68 @@ class MainActivity : ComponentActivity() {
         val countLabel=label("",16f,true); content.addView(countLabel)
         val itemsHost=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; clipChildren=false }; content.addView(itemsHost)
         val status=label("",15f,true);content.addView(status)
-        var items=catalogue.allUhd()
-        var shown=0
-        lateinit var more: TextView
-        fun append() {
-            itemsHost.removeView(more)
-            val next=items.drop(shown).take(30); shown+=next.size
-            val previous=content; content=itemsHost
-            try { grid(next,::openShow) } finally { content=previous }
-            countLabel.text="${items.size} programmes"
-            more.text="Show more programmes  ›"; if(shown<items.size) itemsHost.addView(more)
-        }
-        more=discoveryText("Show more programmes  ›") { append() }; append()
-        fun updateInPlace() {
-            if(!itemsHost.isAttachedToWindow) return
-            val scroller=body.parent as? ScrollView
-            val savedY=scroller?.scrollY ?: 0
-            val focusedDesc=content.findFocus()?.contentDescription?.toString()
-            items=catalogue.allUhd()
-            val target=shown.coerceAtLeast(minOf(30,items.size)).coerceAtMost(items.size)
-            itemsHost.removeAllViews()
-            shown=0
-            while(shown<target) {
-                val next=items.drop(shown).take(30)
-                if(next.isEmpty()) break
-                shown+=next.size
+        fun build(index: CatalogueIndex) {
+            var items=index.allUhd()
+            var shown=0
+            lateinit var more: TextView
+            fun append() {
+                itemsHost.removeView(more)
+                val next=items.drop(shown).take(30); shown+=next.size
                 val previous=content; content=itemsHost
                 try { grid(next,::openShow) } finally { content=previous }
+                countLabel.text="${items.size} programmes"
+                more.text="Show more programmes  ›"; if(shown<items.size) itemsHost.addView(more)
             }
-            countLabel.text="${items.size} programmes"
-            more.text="Show more programmes  ›"; if(shown<items.size) itemsHost.addView(more)
-            scroller?.post { scroller.scrollTo(0,savedY) }
-            if(focusedDesc!=null) {
-                fun findByDesc(v: View): View? {
-                    if(v.contentDescription?.toString()==focusedDesc) return v
-                    if(v is ViewGroup) for(i in 0 until v.childCount) findByDesc(v.getChildAt(i))?.let { return it }
-                    return null
+            more=discoveryText("Show more programmes  ›") { append() }; append()
+            fun updateInPlace() {
+                if(!itemsHost.isAttachedToWindow) return
+                val scroller=body.parent as? ScrollView
+                val savedY=scroller?.scrollY ?: 0
+                val focusedDesc=content.findFocus()?.contentDescription?.toString()
+                items=index.allUhd()
+                val target=shown.coerceAtLeast(minOf(30,items.size)).coerceAtMost(items.size)
+                itemsHost.removeAllViews()
+                shown=0
+                while(shown<target) {
+                    val next=items.drop(shown).take(30)
+                    if(next.isEmpty()) break
+                    shown+=next.size
+                    val previous=content; content=itemsHost
+                    try { grid(next,::openShow) } finally { content=previous }
                 }
-                main.post { findByDesc(itemsHost)?.requestFocus() }
+                countLabel.text="${items.size} programmes"
+                more.text="Show more programmes  ›"; if(shown<items.size) itemsHost.addView(more)
+                scroller?.post { scroller.scrollTo(0,savedY) }
+                if(focusedDesc!=null) {
+                    fun findByDesc(v: View): View? {
+                        if(v.contentDescription?.toString()==focusedDesc) return v
+                        if(v is ViewGroup) for(i in 0 until v.childCount) findByDesc(v.getChildAt(i))?.let { return it }
+                        return null
+                    }
+                    main.post { findByDesc(itemsHost)?.requestFocus() }
+                }
             }
+            content.addView(discoveryText("Refresh catalogue") { refreshCatalogue(status,true,::updateInPlace) })
+            refreshCatalogue(status,false,::updateInPlace)
         }
-        content.addView(discoveryText("Refresh catalogue") { refreshCatalogue(status,true,::updateInPlace) })
-        refreshCatalogue(status,false,::updateInPlace)
+        val ready=CatalogueIndex.peek()
+        if(ready!=null) { build(ready); return }
+        // First use: the catalogue is parsed off the main thread, then the screen fills in.
+        countLabel.text="Loading programmes…"
+        val id=generation
+        io.execute { val result=runCatching { catalogue }; main.post {
+            if(isDestroyed || generation!=id || !itemsHost.isAttachedToWindow) return@post
+            result.fold(::build) { error -> countLabel.text=friendlyError(error) }
+        } }
     }
     private fun refreshCatalogue(status: TextView, force: Boolean, done: () -> Unit) {
-        if(refreshingCatalogue || !force && !catalogue.needsRefresh()) return
-        refreshingCatalogue=true;status.text="Updating programme catalogue…"
-        io.execute { val result=runCatching { catalogue.refresh() }; main.post {
+        if(refreshingCatalogue || !force && CatalogueIndex.peek()?.needsRefresh()==false) return
+        refreshingCatalogue=true;if(force) status.text="Updating programme catalogue…"
+        io.execute {
+            val index=runCatching { catalogue }.getOrNull()
+            if(index==null || !force && !index.needsRefresh()) { main.post { refreshingCatalogue=false }; return@execute }
+            if(!force) main.post { if(!isDestroyed && status.isAttachedToWindow) status.text="Updating programme catalogue…" }
+            val result=runCatching { index.refresh(api) }; main.post {
             refreshingCatalogue=false
             if(!isDestroyed && status.isAttachedToWindow) result.fold({
                 val stamp=java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
@@ -458,6 +475,8 @@ class MainActivity : ComponentActivity() {
             if(searchInput!==field) return
             val query=searchQuery; val revision=++searchRevision
             searchTask?.cancel(true)
+            // The first search of a session waits for the catalogue to load on the worker; say so meanwhile.
+            if(CatalogueIndex.peek()==null && results.childCount==0) results.addView(label("Loading programmes…",18f,true))
             searchTask=searchWorker.submit {
                 val blank=query.isBlank()
                 val matches=if(blank) emptyList() else try { catalogue.search(query) } catch (_: java.util.concurrent.CancellationException) { return@submit }

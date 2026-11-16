@@ -176,7 +176,7 @@ class BbcApi(private val context: Context) {
     internal fun verifyUhdSetup(client: OkHttpClient, check: () -> Unit): String {
         if(BuildConfig.DEBUG) context.filesDir.resolve("uhd-probe-debug.txt").writeText("Starting UHD probe\n")
         // Same bounded fallback as the tvOS setup: at most three known UHD programmes, two episodes each.
-        val shows = CatalogueIndex(context,this).allUhd().take(3)
+        val shows = CatalogueIndex.get(context).allUhd().take(3)
         for (show in shows) {
             check()
             val candidates = runCatching {
