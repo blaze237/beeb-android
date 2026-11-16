@@ -88,7 +88,7 @@ class PlaybackActivity : ComponentActivity() {
         next = intent.getStringExtra("next")?.let { Programme.restore(JSONObject(it)) }
         resume = savedInstanceState?.getLong("position") ?: if (intent.getBooleanExtra("restart", false)) 0 else episode?.let(store::resume) ?: 0
         val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true).forceDisableMediaCodecAsynchronousQueueing()
-        player = ExoPlayer.Builder(this, renderers).setLoadControl(PlaybackMemory.createLoadControl()).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply { setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true); setHandleAudioBecomingNoisy(true) }
+        player = ExoPlayer.Builder(this, renderers).setLoadControl(PlaybackMemory.createLoadControl()).setBandwidthMeter(AdaptiveStreaming.bandwidthMeter(this)).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply { setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true); setHandleAudioBecomingNoisy(true) }
         val root = object : FrameLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean = if (handlePlaybackKey(event)) true else super.dispatchKeyEvent(event)
         }.apply { setBackgroundColor(Color.BLACK) }
@@ -219,6 +219,7 @@ class PlaybackActivity : ComponentActivity() {
         val factory = DefaultMediaSourceFactory(DefaultDataSource.Factory(this, upstream))
         // Live starts at the live edge. Passing the VOD resume value (zero) seeks into the DVR window.
         val startPosition = if (episode == null && !(BuildConfig.DEBUG && intent.hasExtra("testStream"))) C.TIME_UNSET else resume
+        player.trackSelectionParameters = AdaptiveStreaming.videoLimits(player.trackSelectionParameters, stream.uhd)
         player.setMediaSource(factory.createMediaSource(media), startPosition)
         player.prepare(); player.playWhenReady = true
         val manager = getSystemService(CAPTIONING_SERVICE) as android.view.accessibility.CaptioningManager

@@ -117,16 +117,10 @@ class BbcApi(private val context: Context) {
                             val captions = runCatching { LiveCaptionResources.create(text, master, selector(xml,"captions").filter { it.contains("\$Number\$") }, ::bytes) }.getOrNull()
                             return Stream(captions?.masterUrl ?: master, liveCaptions = captions)
                         }
-                        val variants = Parsing.variants(text, master).filter { it.height < 2160 }
-                        val best = variants.firstOrNull { it.height >= 1080 }
-                        if (best != null && get(best.url).startsWith("#EXTM3U")) return Stream(best.url, version)
-                        variants.firstOrNull { it.height >= 720 }?.let { v ->
-                            val candidate = v.url.replace(Regex("video=[0-9]+"), "video=12000000")
-                            if (candidate != v.url) runCatching { get(candidate) }.getOrNull()?.let { media ->
-                                if (media.startsWith("#EXTM3U") && media.contains("#EXTINF:") && media.contains("video=12000000")) return Stream(candidate, version)
-                            }
-                        }
-                        variants.firstOrNull()?.let { candidate -> if (fallback == null || candidate.height > fallback!!.height || candidate.height == fallback!!.height && candidate.bandwidth > fallback!!.bandwidth) fallback = candidate }
+                        // Hand ExoPlayer the master so ABR can step down on weak Wi-Fi; prefer a master whose 1080p rendition actually loads.
+                        val best = Parsing.variants(text, master).firstOrNull { it.height in 1080 until 2160 }
+                        if (best != null && get(best.url).startsWith("#EXTM3U")) return Stream(master, version)
+                        AdaptiveStreaming.hdTop(text, master)?.let { candidate -> if (fallback == null || candidate.height > fallback!!.height || candidate.height == fallback!!.height && candidate.bandwidth > fallback!!.bandwidth) fallback = candidate }
                         if (text.contains("#EXTINF:")) return Stream(master, version)
                     } catch (e: Exception) { last = e }
                 }
