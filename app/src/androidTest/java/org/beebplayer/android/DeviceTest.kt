@@ -88,11 +88,11 @@ class DeviceTest {
         instrument.runOnMainSync { ui = activity.debugSnapshot() }
         assertEquals("Play", ui.optString("playLabel")); assertTrue(ui.optBoolean("controlsVisible"))
         instrument.runOnMainSync { activity.debugControls().play.performClick() }
-        Thread.sleep(2500)
+        Thread.sleep(CONTROLS_TIMEOUT_MS + 1000L)
         instrument.runOnMainSync { ui = activity.debugSnapshot() }
         assertFalse("Transport must fade during playback", ui.optBoolean("controlsVisible"))
         instrument.runOnMainSync { activity.debugControls().show(); activity.debugControls().quality.performClick() }
-        Thread.sleep(2000)
+        Thread.sleep(CONTROLS_TIMEOUT_MS + 500L)
         var open = false
         instrument.runOnMainSync { open = activity.debugControls().debugDialogShowing(); activity.debugControls().debugDismissDialog() }
         assertTrue("Quality dialog must survive the transport timeout", open)
