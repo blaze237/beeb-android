@@ -109,19 +109,26 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     }
     /** Focus [target] so DPAD has somewhere to go once the controller is up. */
     private fun focusTarget(target: View) {
-        val seek = seekTarget()
-        val current = listOf(seek, play, detailsButton, quality, skip, nextButton).firstOrNull { it.hasFocus() && it.isShown }
         // showController() always hands focus to play first; only stay put when focus is
-        // already where we want it or the user placed it on another control.
+        // already where we want it or the user placed it on another control. Any shown
+        // control counts (incl. rewind/forward), so repeated skips keep focus on the skip button.
+        val current = focusedControl()
         if (current != null && (current != play || target == play)) return
         if (target.isShown) target.requestFocus() else play.requestFocus()
         // If the controller views haven't finished becoming visible, the first
         // request can fail silently and leave nothing focused. Retry once after layout.
         playerView.post {
-            if (listOf(seek, play, detailsButton, quality, skip, nextButton).none { it.hasFocus() && it.isShown }) {
+            if (focusedControl() == null) {
                 if (target.isShown) target.requestFocus() else play.requestFocus()
             }
         }
+    }
+    /** The shown, focused view inside the Media3 controller or these extras, if any. */
+    private fun focusedControl(): View? {
+        val focused = (context as? android.app.Activity)?.currentFocus?.takeIf { it.isShown } ?: return null
+        var parent = focused.parent
+        while (parent != null) { if (parent === playerView || parent === this) return focused; parent = parent.parent }
+        return null
     }
     /** True when Select should toggle play/pause instead of clicking the focused view. */
     fun centerShouldToggle(): Boolean {
