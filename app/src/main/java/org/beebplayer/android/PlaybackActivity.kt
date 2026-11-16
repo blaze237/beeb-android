@@ -67,7 +67,9 @@ class PlaybackActivity : ComponentActivity() {
     private var playerFailure = ""
     private var failureDetail = ""
     private var autoRetries = 0
-    private val autoRetry = Runnable { if (alive) { if (episode == null) player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true } }
+    // A retry that comes due while backgrounded waits for onStart, so audio never starts behind another app.
+    private val autoRetry = Runnable { if (alive) { if (!foreground) { retryOnStart = true; return@Runnable }; if (episode == null) player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true } }
+    private var retryOnStart = false
     private var currentSkip: Skip? = null
     private var lastSave = 0L
     // Background lifecycle: the player's media is cleared in onStop (freeing the decoder and buffers) and re-prepared in onStart.
@@ -193,7 +195,7 @@ class PlaybackActivity : ComponentActivity() {
         status.text = "Reconnecting…"; status.visibility = View.VISIBLE
         main.postDelayed(autoRetry, autoRetryDelayMs(autoRetries++))
     }
-    private fun cancelAutoRetry() { main.removeCallbacks(autoRetry) }
+    private fun cancelAutoRetry() { main.removeCallbacks(autoRetry); retryOnStart = false }
     private fun hideError() { cancelAutoRetry(); retryAction = null; if (::errorCard.isInitialized) errorCard.visibility = View.GONE }
     private fun retryPlayback() { val current = source; if (current != null) prepare(current) else resolve(lastAllowUhd) }
     private fun friendlyPlayerError(error: PlaybackException): String {
@@ -287,6 +289,7 @@ class PlaybackActivity : ComponentActivity() {
         foreground = true
         if (!::player.isInitialized) return
         main.removeCallbacks(tick); main.post(tick)
+        if (retryOnStart) { retryOnStart = false; main.post(autoRetry) }
         val stream = source
         if (restoreOnStart && stream != null) {
             restoreOnStart = false
