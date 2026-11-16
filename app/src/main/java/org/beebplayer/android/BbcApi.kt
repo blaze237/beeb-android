@@ -21,6 +21,25 @@ class BbcApi(private val context: Context) {
     val vault = IdentityVault(context)
     companion object {
         private val sharedHttp: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build() }
+        private const val CHANNEL_THREADS = 5
+        private const val CHANNEL_TIMEOUT_MS = 30_000L
+
+        /**
+         * Runs [task] for every item on a small pool created for this call, returning results in input order.
+         * A task that throws, or has not finished within [timeoutMs] overall, yields [fallback] for its item.
+         * The pool is always shut down (interrupting stragglers); an interrupt of the caller propagates.
+         */
+        internal fun <T, R> parallelOrdered(items: List<T>, threads: Int, timeoutMs: Long, fallback: (T) -> R, task: (T) -> R): List<R> {
+            if (items.isEmpty()) return emptyList()
+            val counter = java.util.concurrent.atomic.AtomicInteger()
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(minOf(threads, items.size).coerceAtLeast(1)) { r ->
+                Thread(r, "beeb-channels-" + counter.incrementAndGet()).apply { isDaemon = true }
+            }
+            try {
+                val futures = pool.invokeAll(items.map { item -> java.util.concurrent.Callable { task(item) } }, timeoutMs, TimeUnit.MILLISECONDS)
+                return futures.mapIndexed { i, f -> if (f.isCancelled) fallback(items[i]) else runCatching { f.get() }.getOrElse { fallback(items[i]) } }
+            } finally { pool.shutdownNow() }
+        }
     }
     fun get(url: String, client: OkHttpClient = http): String {
         if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Request cancelled")
@@ -80,13 +99,15 @@ class BbcApi(private val context: Context) {
         val pid=Parsing.pid(id)
         return PlaybackVersions.episode(get("https://ibl.api.bbc.co.uk/ibl/v1/episodes/$pid"),pid)
     }
-    fun channels(): List<Channel> = json("https://ibl.api.bbc.co.uk/ibl/v1/channels").list("channels").filter { it.optBoolean("has_schedule") }.map { j ->
-        val id = j.text("id"); val name = j.text("title")
-        runCatching {
+    fun channels(): List<Channel> {
+        val list = json("https://ibl.api.bbc.co.uk/ibl/v1/channels").list("channels").filter { it.optBoolean("has_schedule") }.map { it.text("id") to it.text("title") }
+        // Broadcasts are fetched concurrently (bounded) instead of N sequential requests; order is preserved
+        // and any channel whose schedule fails or times out falls back to its bare name.
+        return parallelOrdered(list, CHANNEL_THREADS, CHANNEL_TIMEOUT_MS, { (id, name) -> Channel(id, name) }) { (id, name) ->
             val slot = Parsing.broadcast(json("https://ibl.api.bbc.co.uk/ibl/v1/channels/$id/broadcasts?per_page=20").optJSONObject("broadcasts")?.list("elements").orEmpty(), Instant.now())
             val e = slot.current?.optJSONObject("episode")
             Channel(id, name, e?.text("title") ?: name, artwork(e?.optJSONObject("images")), slot.nextTitle, slot.progress)
-        }.getOrDefault(Channel(id, name))
+        }
     }
     private fun selector(xml: String, kind: String): List<String> {
         val parser = Xml.newPullParser(); parser.setInput(StringReader(xml)); var matching = false; val urls = mutableListOf<String>()
