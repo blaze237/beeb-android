@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- View tag key holding an ImageView's pending lazy image request (MainActivity Images). -->
+    <item name="beeb_image_request" type="id" />
+</resources>
