@@ -258,7 +258,8 @@ class MainActivity : ComponentActivity() {
     private fun viewAt(root: ViewGroup, path: List<Int>): View? { var v: View = root; for (i in path) v = (v as? ViewGroup)?.getChildAt(i) ?: return null; return v }
     // Continue Watching cards carry a tag because their description includes changing progress text.
     private fun focusKey(view: View): String? = (view.tag as? String) ?: view.contentDescription?.toString()
-    private fun canFocus(view: View) = view.isFocusable && view.isEnabled && view.visibility == View.VISIBLE
+    // Scroll containers are focusable by default but draw no focus and ignore OK, so they never count.
+    private fun canFocus(view: View) = view !is ScrollView && view !is HorizontalScrollView && view.isFocusable && view.isEnabled && view.visibility == View.VISIBLE
     private fun findFocusable(root: View, match: (View) -> Boolean): View? {
         if (root.visibility != View.VISIBLE) return null
         if (canFocus(root) && match(root)) return root
@@ -910,7 +911,7 @@ class MainActivity : ComponentActivity() {
                     for (i in 0 until line.childCount) (line.getChildAt(i) as TextView).apply {
                         val active = tag == selected
                         setTextColor(if (active || hasFocus()) Color.WHITE else 0xFFB6B2C0.toInt()); setTypeface(null, if (active || hasFocus()) Typeface.BOLD else Typeface.NORMAL)
-                        background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(if (active) pink else if (hasFocus()) 0xFF382039.toInt() else Color.TRANSPARENT); if (!active && hasFocus()) setStroke(dp(4), pink) }
+                        background = GradientDrawable().apply { cornerRadius = dp(24).toFloat(); setColor(if (active) pink else if (hasFocus()) 0xFF382039.toInt() else Color.TRANSPARENT); if (hasFocus()) setStroke(dp(4), if (active) Color.WHITE else pink) }
                     }
                 }
                 groups.keys.forEach { title ->
