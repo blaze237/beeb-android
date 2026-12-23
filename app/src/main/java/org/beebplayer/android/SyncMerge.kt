@@ -29,7 +29,8 @@ data class SyncState(
 /** Pure merge rules for sync: per item, the newest change wins (a newer tombstone beats an older record and vice versa). */
 object SyncMerge {
     const val VERSION = 1
-    const val HISTORY_LIMIT = 40
+    /** Records kept per TV and in the gist. Older versions trim to 40; see [merge] for why that loses nothing here. */
+    const val HISTORY_LIMIT = 200
     const val TOMBSTONE_DAYS = 90L
     private const val TOMBSTONE_LIMIT = 500
 
@@ -42,11 +43,20 @@ object SyncMerge {
         val saved = j.list("saved").mapNotNull { s -> runCatching { SavedEntry(Programme.restore(s.getJSONObject("show")), s.optLong("updated")) }.getOrNull() }
         return SyncState(history, stamps("historyRemoved"), saved, stamps("savedRemoved"))
     }
-    fun progress(j: JSONObject) = Progress(Programme.restore(j.getJSONObject("episode")), j.optJSONObject("next")?.let(Programme::restore), j.optLong("position"), j.optLong("duration"), j.optBoolean("completed"), j.optLong("updated"))
+    /** One stored or synced history record, repaired if its next episode is the episode itself. */
+    fun progress(j: JSONObject) = Progress(
+        Programme.restore(j.getJSONObject("episode")), j.optJSONObject("next")?.let(Programme::restore),
+        j.optLong("position"), j.optLong("duration"), j.optBoolean("completed"), j.optLong("updated"),
+    ).withoutSelfNext()
 
+    /**
+     * A record that is merely missing from one side is kept; only a tombstone removes it. So when an older version
+     * has cut the gist down to its own 40 records, the next sync here puts the rest back.
+     * On equal stamps [a] (this TV) wins.
+     */
     fun merge(a: SyncState, b: SyncState, now: Long): SyncState {
         val historyRemoved = tombstones(a.historyRemoved, b.historyRemoved, now)
-        val history = (a.history + b.history).groupBy { it.episode.id }.values.map { it.maxBy { p -> p.updated } }
+        val history = (a.history + b.history).map { it.withoutSelfNext() }.groupBy { it.episode.id }.values.map { it.maxBy { p -> p.updated } }
             .filter { (historyRemoved[it.episode.id] ?: Long.MIN_VALUE) < it.updated }
             .sortedByDescending { it.updated }.take(HISTORY_LIMIT)
         val savedRemoved = tombstones(a.savedRemoved, b.savedRemoved, now)
@@ -61,6 +71,14 @@ object SyncMerge {
         return (a.keys + b.keys).associateWith { maxOf(a[it] ?: 0, b[it] ?: 0) }.filterValues { it >= cutoff }
             .entries.sortedByDescending { it.value }.take(TOMBSTONE_LIMIT).associate { it.key to it.value }
     }
-    /** Canonical comparison so an unchanged gist is not rewritten (and does not grow a new revision) on every sync. */
-    fun same(a: SyncState, b: SyncState) = a.json().toString() == b.json().toString()
+    /** True when nothing differs, so an unchanged state is neither stored nor uploaded again. */
+    fun same(a: SyncState, b: SyncState) = a == b
+    /**
+     * Whether the gist needs rewriting. Refreshed details of a saved programme alone do not count: they carry no
+     * newer stamp, so two TVs holding different details would otherwise overwrite each other on every sync.
+     */
+    fun needsUpload(remote: SyncState, merged: SyncState): Boolean {
+        fun SyncState.savedStamps() = saved.map { it.show.id to it.updated }
+        return remote.copy(saved = emptyList()) != merged.copy(saved = emptyList()) || remote.savedStamps() != merged.savedStamps()
+    }
 }

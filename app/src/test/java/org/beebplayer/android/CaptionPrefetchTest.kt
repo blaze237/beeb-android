@@ -38,4 +38,17 @@ class CaptionPrefetchTest {
             assertEquals("ok", it.result("v1"))
         }
     }
+
+    @Test fun slowCaptionsAreGivenUpAndCancelled() {
+        val cancelled = CountDownLatch(1)
+        CaptionPrefetch(waitMs = 100) { _, _ ->
+            try { Thread.sleep(30_000) } catch (e: InterruptedException) { cancelled.countDown() }
+            "late"
+        }.use {
+            val began = System.nanoTime()
+            assertEquals("", it.result("v1"))
+            assertEquals(true, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began) < 5_000)
+            assertEquals(true, cancelled.await(5, TimeUnit.SECONDS))
+        }
+    }
 }

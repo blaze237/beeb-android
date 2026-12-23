@@ -21,6 +21,7 @@ import java.util.concurrent.Executors
 object LiveHomeChannels {
     private const val ROW = "beeb-live-channels"
     private const val JOB = 304013
+    private const val FRESH_MS = 15 * 60_000L
     fun link(context: Context, id: String): Intent {
         require(id.matches(Regex("[a-z0-9_]{1,80}")))
         return Intent(Intent.ACTION_VIEW, Uri.Builder().scheme("beeb").authority("live").appendPath(id).build(), context, MainActivity::class.java)
@@ -35,7 +36,7 @@ object LiveHomeChannels {
         if (android.os.Build.VERSION.SDK_INT < 26) error("TV home channels need Android 8.0 or later")
         require(channels.isNotEmpty())
         val helper = PreviewChannelHelper(context)
-        val preferences = context.getSharedPreferences("live-home", Context.MODE_PRIVATE)
+        val preferences = preferences(context)
         var rowId = preferences.getLong("row", -1)
         val existingRows = helper.allChannels
         if (existingRows.none { it.id == rowId }) {
@@ -69,15 +70,54 @@ object LiveHomeChannels {
             else context.contentResolver.update(TvContractCompat.buildPreviewProgramUri(old), values, null, null)
         }
         existing.values.forEach(helper::deletePreviewProgram)
-        preferences.edit().putLong("row", rowId).putLong("updated", System.currentTimeMillis()).apply()
+        preferences.edit().putLong("row", rowId).putLong("updated", System.currentTimeMillis()).remove("failures").remove("attempted").apply()
         schedule(context)
         return rowId
     }
-    fun refreshIfNeeded(context: Context) {
-        val preferences = context.getSharedPreferences("live-home", Context.MODE_PRIVATE)
-        if (System.currentTimeMillis() - preferences.getLong("updated", 0) < 15 * 60_000) return
-        runCatching { publish(context, BbcApi(context).channels()) }
+    private fun preferences(context: Context) = context.getSharedPreferences("live-home", Context.MODE_PRIVATE)
+    /** Records that the user asked for the TV-home row, so it is kept up to date from now on. */
+    fun optIn(context: Context) {
+        preferences(context).edit().putBoolean("optedIn", true).remove("failures").remove("attempted").apply()
+        if (supported) schedule(context)
     }
+    private val supported get() = android.os.Build.VERSION.SDK_INT >= 26
+    /**
+     * True when the row should be kept up to date: the user asked for it, or an earlier version, which published the
+     * row unasked, left one that the user has made visible in the launcher.
+     */
+    internal fun wanted(context: Context): Boolean {
+        if (!supported) return false
+        val preferences = preferences(context)
+        if (preferences.getBoolean("optedIn", false)) return true
+        if (!preferences.contains("row")) return false
+        val row = preferences.getLong("row", -1)
+        return runCatching {
+            PreviewChannelHelper(context).allChannels.any { it.isBrowsable && (it.id == row || it.internalProviderId == ROW) }
+        }.getOrDefault(false)
+    }
+    /** Keeps a wanted row fresh at launch. Does nothing at all, network included, when the row is not wanted. */
+    fun refreshIfNeeded(context: Context) {
+        if (!wanted(context)) return
+        schedule(context)
+        if (System.currentTimeMillis() - preferences(context).getLong("updated", 0) in 0 until FRESH_MS) return
+        refresh(context) { false }
+    }
+    /** Downloads and publishes unless a recent failure says to wait. Failures are recorded, unless [stopped]. */
+    internal fun refresh(context: Context, stopped: () -> Boolean) {
+        val preferences = preferences(context)
+        val failures = preferences.getInt("failures", 0)
+        if (!attemptDue(System.currentTimeMillis(), preferences.getLong("attempted", 0), failures)) return
+        val result = runCatching { publish(context, BbcApi(context).channels()) }
+        if (result.isFailure && !stopped()) {
+            preferences.edit().putInt("failures", failures + 1).putLong("attempted", System.currentTimeMillis()).apply()
+        }
+    }
+    /** After failures in a row: 15 min, 30 min, 1 h ... up to 8 h. A clock set back does not block attempts. */
+    internal fun attemptDue(now: Long, attempted: Long, failures: Int): Boolean {
+        if (failures <= 0 || now < attempted) return true
+        return now - attempted >= FRESH_MS shl (failures - 1).coerceAtMost(5)
+    }
+    internal fun cancelJob(context: Context) { context.getSystemService(JobScheduler::class.java).cancel(JOB) }
     fun requestVisible(context: Context, row: Long) { TvContractCompat.requestChannelBrowsable(context, row) }
     private fun schedule(context: Context) {
         val scheduler = context.getSystemService(JobScheduler::class.java)
@@ -94,8 +134,11 @@ class LiveChannelJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         stopped = false
         executor = Executors.newSingleThreadExecutor().also { it.execute {
-            val ok = runCatching { LiveHomeChannels.publish(this, BbcApi(this).channels()) }.isSuccess
-            if (!stopped) jobFinished(params, !ok)
+            val wanted = LiveHomeChannels.wanted(this)
+            if (wanted) LiveHomeChannels.refresh(this) { stopped }
+            // Never asks for an early rerun: failures back off and the next period tries again.
+            if (!stopped) jobFinished(params, false)
+            if (!wanted) LiveHomeChannels.cancelJob(this)
             it.shutdown()
         } }
         return true

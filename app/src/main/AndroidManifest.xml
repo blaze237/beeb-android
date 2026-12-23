@@ -6,10 +6,10 @@
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <queries><intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent></queries>
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:banner="@drawable/tv_banner" android:theme="@style/AppTheme" android:allowBackup="false" android:dataExtractionRules="@xml/backup_rules" android:supportsRtl="true" android:usesCleartextTraffic="false" android:largeHeap="true">
-        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape" android:banner="@drawable/tv_banner">
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape" android:configChanges="keyboard|keyboardHidden|navigation|touchscreen|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|colorMode" android:banner="@drawable/tv_banner">
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LEANBACK_LAUNCHER" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
         <service android:name=".LiveChannelJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true" />
-        <activity android:name=".PlaybackActivity" android:exported="false" android:screenOrientation="landscape" android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout" />
+        <activity android:name=".PlaybackActivity" android:exported="false" android:screenOrientation="landscape" android:configChanges="keyboard|keyboardHidden|navigation|touchscreen|orientation|screenSize|smallestScreenSize|screenLayout|uiMode|colorMode" />
     </application>
 </manifest>

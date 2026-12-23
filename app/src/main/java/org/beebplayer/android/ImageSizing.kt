@@ -22,4 +22,30 @@ internal object ImageSizing {
 
     /** Memory-cache budget in KiB: 1/8 of the per-app heap, clamped to a sane range. */
     fun cacheKiB(memoryClassMb: Int): Int = (memoryClassMb.coerceAtLeast(16) * 1024 / 8).coerceIn(8 * 1024, 64 * 1024)
+
+    /**
+     * How much of a [maxKiB] memory cache to keep for a ComponentCallbacks2 trim level. Everything goes once the app
+     * is in the background or memory is critical; a quarter stays when the whole app has just been hidden, so a quick
+     * return is still smooth.
+     */
+    fun keepKiB(trimLevel: Int, maxKiB: Int): Int = when {
+        trimLevel >= 40 -> 0 // TRIM_MEMORY_BACKGROUND and above
+        trimLevel >= 20 -> maxKiB / 4 // TRIM_MEMORY_UI_HIDDEN
+        trimLevel >= 15 -> 0 // TRIM_MEMORY_RUNNING_CRITICAL
+        trimLevel >= 10 -> maxKiB / 2 // TRIM_MEMORY_RUNNING_LOW
+        else -> maxKiB
+    }
+}
+
+/** URLs that failed within the last [ttlMs]. Thread-safe. */
+internal class FailedUrls(private val ttlMs: Long, private val clock: () -> Long) {
+    private val failedAt = HashMap<String, Long>()
+    @Synchronized fun add(url: String) {
+        val now = clock()
+        failedAt.values.removeAll { now - it >= ttlMs }
+        failedAt[url] = now
+    }
+    @Synchronized fun contains(url: String) = failedAt[url]?.let { clock() - it < ttlMs } == true
+    @Synchronized fun remove(url: String) = failedAt.remove(url) != null
+    @Synchronized fun clear() = failedAt.clear()
 }

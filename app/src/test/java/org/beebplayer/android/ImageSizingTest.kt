@@ -45,4 +45,20 @@ class ImageSizingTest {
         assertEquals(8 * 1024, ImageSizing.cacheKiB(32))
         assertEquals(64 * 1024, ImageSizing.cacheKiB(1024))
     }
+
+    @Test fun memoryPressureTrimsInSteps() {
+        assertEquals(1000, ImageSizing.keepKiB(5, 1000)) // RUNNING_MODERATE
+        assertEquals(500, ImageSizing.keepKiB(10, 1000)) // RUNNING_LOW
+        assertEquals(0, ImageSizing.keepKiB(15, 1000)) // RUNNING_CRITICAL
+        assertEquals(250, ImageSizing.keepKiB(20, 1000)) // UI_HIDDEN
+        for (level in listOf(40, 60, 80)) assertEquals(0, ImageSizing.keepKiB(level, 1000))
+    }
+
+    @Test fun failuresExpire() {
+        var now = 0L; val failed = FailedUrls(60) { now }
+        failed.add("a"); now = 59; assertEquals(true, failed.contains("a"))
+        failed.add("b"); now = 60; assertEquals(false, failed.contains("a")); assertEquals(true, failed.contains("b"))
+        assertEquals(true, failed.remove("b")); assertEquals(false, failed.remove("b"))
+        failed.add("c"); failed.clear(); assertEquals(false, failed.contains("c"))
+    }
 }

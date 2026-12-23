@@ -11,4 +11,9 @@ class CenterKeyActionTest {
     @Test fun focusedActionActivatesInsteadOfToggling() {
         assertEquals(CenterKeyAction.ACTIVATE_FOCUSED, centerKeyAction(focusedIsAction = true))
     }
+
+    @Test fun offeredSkipBeatsTogglingButNotAFocusedAction() {
+        assertEquals(CenterKeyAction.SKIP, centerKeyAction(focusedIsAction = false, skipOffered = true))
+        assertEquals(CenterKeyAction.ACTIVATE_FOCUSED, centerKeyAction(focusedIsAction = true, skipOffered = true))
+    }
 }

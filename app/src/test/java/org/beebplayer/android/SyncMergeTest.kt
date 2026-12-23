@@ -41,7 +41,7 @@ class SyncMergeTest {
     @Test fun oldTombstonesArePrunedAndHistoryIsCapped() {
         val old = SyncState(historyRemoved = mapOf("gone" to now - (SyncMerge.TOMBSTONE_DAYS + 1) * 86_400_000L))
         assertTrue(SyncMerge.merge(old, SyncState(), now).historyRemoved.isEmpty())
-        val many = SyncState(history = (1..60).map { watched("e$it", 10_000, now - it) })
+        val many = SyncState(history = (1..SyncMerge.HISTORY_LIMIT + 20).map { watched("e$it", 10_000, now - it) })
         assertEquals(SyncMerge.HISTORY_LIMIT, SyncMerge.merge(many, SyncState(), now).history.size)
     }
 
@@ -65,5 +65,34 @@ class SyncMergeTest {
             .put(JSONObject().put("id", "y").put("files", JSONObject().put(GitHubSync.FILE, JSONObject())))
         assertEquals("y", GitHubSync.findSyncGist(gists))
         assertNull(GitHubSync.findSyncGist(JSONArray()))
+    }
+
+    @Test fun olderVersionTrimmingTheGistLosesNothingHere() {
+        val here = SyncState(history = (1..120).map { watched("e$it", 10_000, now - it) })
+        val trimmed = SyncState(history = here.history.take(39) + watched("other", 5_000, now - 60))
+        val merged = SyncMerge.merge(here, trimmed, now)
+        assertEquals(121, merged.history.size)
+        assertTrue(merged.history.containsAll(here.history))
+        assertTrue(SyncMerge.needsUpload(trimmed, merged)) // the full list goes back to the gist
+        assertTrue(SyncMerge.same(merged, SyncMerge.merge(merged, trimmed, now)))
+    }
+
+    @Test fun selfNextIsRepairedFromTheGistAndInMerges() {
+        val poisoned = Progress(ep("a"), ep("a"), 100, 100, true, now)
+        val state = SyncState(history = listOf(poisoned))
+        assertNull(SyncMerge.parse(JSONObject(state.json().toString())).history.single().next)
+        assertNull(SyncMerge.merge(state, SyncState(), now).history.single().next)
+        val good = poisoned.copy(next = ep("b"))
+        assertEquals(good, SyncMerge.merge(SyncState(history = listOf(good)), SyncState(), now).history.single())
+    }
+
+    @Test fun refreshedSavedDetailsAloneAreNotUploaded() {
+        val gist = SyncState(saved = listOf(SavedEntry(Programme("s", "Show"), 5)))
+        val here = SyncState(saved = listOf(SavedEntry(Programme("s", "Show", summary = "Fresh"), 5)))
+        val merged = SyncMerge.merge(here, gist, now)
+        assertEquals("Fresh", merged.saved.single().show.summary)
+        assertEquals(false, SyncMerge.needsUpload(gist, merged))
+        assertTrue(SyncMerge.needsUpload(gist, merged.copy(savedRemoved = mapOf("x" to now))))
+        assertTrue(SyncMerge.needsUpload(gist, SyncState(saved = listOf(SavedEntry(Programme("s", "Show"), 6)))))
     }
 }

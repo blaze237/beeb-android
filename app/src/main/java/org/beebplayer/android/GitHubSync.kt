@@ -113,7 +113,7 @@ object GitHubSync {
             if (id != null) remote = try { readGist(token, id) } catch (_: NotFound) { id = null; null }
             val now = System.currentTimeMillis()
             val merged = SyncMerge.merge(store.snapshot(), remote ?: SyncState(), now)
-            if (remote == null || !SyncMerge.same(remote, merged)) id = writeGist(token, id, merged)
+            if (remote == null || SyncMerge.needsUpload(remote, merged)) id = writeGist(token, id, merged)
             p.edit().putString("gistId", id).putLong("lastSync", now).remove("problem").apply()
             store.apply(merged, now)
         } catch (_: AuthExpired) { p.edit().putString("problem", RECONNECT).apply(); false }

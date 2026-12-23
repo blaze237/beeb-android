@@ -23,6 +23,22 @@ class BbcApi(private val context: Context) {
         internal val sharedHttp: OkHttpClient by lazy { OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).build() }
         private const val CHANNEL_THREADS = 5
         private const val CHANNEL_TIMEOUT_MS = 30_000L
+        private const val LISTING_TIMEOUT_S = 15L
+        private const val PROBE_TIMEOUT_S = 7L
+
+        /**
+         * Checks one HLS master. Playback gets the master itself, so ABR can step down on weak Wi-Fi; a master whose
+         * 1080p rendition actually loads is preferred.
+         */
+        internal fun probeHd(master: String, get: (String) -> String): HdProbe {
+            val text = get(master)
+            if (!text.startsWith("#EXTM3U")) return HdProbe()
+            val top = AdaptiveStreaming.hdTop(text, master)
+            val best = Parsing.variants(text, master).firstOrNull { it.height in 1080 until 2160 }
+                ?: return HdProbe(confirmed = text.contains("#EXTINF:"), no1080 = top != null, fallback = top)
+            val loaded = runCatching { get(best.url).startsWith("#EXTM3U") }
+            return HdProbe(confirmed = loaded.getOrDefault(false), fallback = top, shaky = loaded.isFailure)
+        }
 
         /**
          * Runs [task] for every item on a small pool created for this call, returning results in input order.
@@ -44,10 +60,25 @@ class BbcApi(private val context: Context) {
     fun get(url: String, client: OkHttpClient = http): String {
         if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Request cancelled")
         require(url.startsWith("https://"))
-        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
-            check(response.isSuccessful) { "BBC returned HTTP ${response.code}. Content or network access may be restricted." }
-            return response.body?.string() ?: error("Empty service response")
+        return text(client.newCall(Request.Builder().url(url).build()))
+    }
+    private fun text(call: okhttp3.Call): String = call.execute().use { response ->
+        check(response.isSuccessful) { "BBC returned HTTP ${response.code}. Content or network access may be restricted." }
+        response.body?.string() ?: error("Empty service response")
+    }
+    /** Requests with a total time limit each, all cancelled by [close] so that no worker thread outlives its search. */
+    private inner class CallGroup(timeoutSeconds: Long) : AutoCloseable {
+        private val client = http.newBuilder().callTimeout(timeoutSeconds, TimeUnit.SECONDS).build()
+        private val calls = java.util.concurrent.ConcurrentHashMap.newKeySet<okhttp3.Call>()
+        @Volatile private var closed = false
+        fun get(url: String): String {
+            require(url.startsWith("https://"))
+            val call = client.newCall(Request.Builder().url(url).build())
+            calls.add(call)
+            if (closed) call.cancel()
+            try { return text(call) } finally { calls.remove(call) }
         }
+        override fun close() { closed = true; calls.forEach { it.cancel() } }
     }
     private fun bytes(url: String, limit: Int): ByteArray {
         require(url.startsWith("https://"))
@@ -128,34 +159,42 @@ class BbcApi(private val context: Context) {
         return urls.distinct()
     }
     private fun probeDebug(message: String) { if(BuildConfig.DEBUG) context.filesDir.resolve("uhd-probe-debug.txt").appendText(message+"\n") }
-    private fun listing(version: String, set: String, selectorVersion: Int = 6) = get("https://open.live.bbc.co.uk/mediaselector/$selectorVersion/select/version/2.0/mediaset/$set/vpid/$version/format/xml")
-    // onListing receives each mediaselector listing hd() fetches so stream() can reuse it (captions) instead of re-requesting it.
-    private fun hd(version: String, live: Boolean = false, onListing: ((String) -> Unit)? = null): Stream {
-        var last: Exception? = null
-        var fallback: Variant? = null
-        for (api in listOf(6, 5)) for (set in listOf("iptv-all", "pc")) {
-            try {
-                val xml = listing(version, set, api)
-                onListing?.invoke(xml)
-                val masters = selector(xml, "video")
-                for (master in masters) {
-                    try {
-                        val text = get(master); if (!text.startsWith("#EXTM3U")) continue
-                        if (live) {
-                            val captions = runCatching { LiveCaptionResources.create(text, master, selector(xml,"captions").filter { it.contains("\$Number\$") }, ::bytes) }.getOrNull()
-                            return Stream(captions?.masterUrl ?: master, liveCaptions = captions)
-                        }
-                        // Hand ExoPlayer the master so ABR can step down on weak Wi-Fi; prefer a master whose 1080p rendition actually loads.
-                        val best = Parsing.variants(text, master).firstOrNull { it.height in 1080 until 2160 }
-                        if (best != null && get(best.url).startsWith("#EXTM3U")) return Stream(master, version)
-                        AdaptiveStreaming.hdTop(text, master)?.let { candidate -> if (fallback == null || candidate.height > fallback!!.height || candidate.height == fallback!!.height && candidate.bandwidth > fallback!!.bandwidth) fallback = candidate }
-                        if (text.contains("#EXTINF:")) return Stream(master, version)
-                    } catch (e: Exception) { last = e }
+    private fun listingUrl(version: String, set: String, selectorVersion: Int = 6) =
+        "https://open.live.bbc.co.uk/mediaselector/$selectorVersion/select/version/2.0/mediaset/$set/vpid/$version/format/xml"
+    private val hdListings = listOf(6 to "iptv-all", 6 to "pc", 5 to "iptv-all", 5 to "pc") // most preferred first
+    /**
+     * The best HD master of a programme version; see [HdPlan] for the order of preference. [onListing] receives the
+     * most preferred listing that loaded, once, so stream() can reuse it for captions instead of requesting it again.
+     */
+    private fun hd(version: String, onListing: ((String) -> Unit)? = null): Stream {
+        val xml = java.util.concurrent.atomic.AtomicReferenceArray<String>(hdListings.size)
+        CallGroup(LISTING_TIMEOUT_S).use { listingCalls ->
+            CallGroup(PROBE_TIMEOUT_S).use { probeCalls ->
+                val search = HdSearch(
+                    hdListings.size,
+                    list = { i ->
+                        val (api, set) = hdListings[i]
+                        val text = listingCalls.get(listingUrl(version, set, api))
+                        xml.set(i, text)
+                        selector(text, "video")
+                    },
+                    probe = { master -> probeHd(master, probeCalls::get) },
+                    onListing = { i -> onListing?.invoke(xml.get(i)) },
+                )
+                val master = try { search.run() } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw java.io.InterruptedIOException("Request cancelled")
                 }
-            } catch (e: Exception) { last = e }
+                return Stream(master ?: error(search.lastError?.message ?: "No compatible BBC stream returned"), version)
+            }
         }
-        fallback?.let { return Stream(it.url, version) }
-        error(last?.message ?: "No compatible BBC stream returned")
+    }
+    private fun liveStream(xml: String, master: String): Stream? {
+        val text = get(master)
+        if (!text.startsWith("#EXTM3U")) return null
+        val captionUrls = selector(xml, "captions").filter { it.contains("\$Number\$") }
+        val captions = runCatching { LiveCaptionResources.create(text, master, captionUrls, ::bytes) }.getOrNull()
+        return Stream(captions?.masterUrl ?: master, liveCaptions = captions)
     }
     private fun uhd(p: Programme, client: OkHttpClient = vault.selectorClient(), details: JSONObject? = null): Stream {
         val versions = PlaybackVersions.available(details ?: episodeJson(p.id)).map { it.text("id") }
@@ -241,7 +280,7 @@ class BbcApi(private val context: Context) {
     fun stream(p: Programme, allowUhd: Boolean): Stream {
         val details = episodeJson(p.id)
         val fresh = Programme.episode(details)
-        CaptionPrefetch(::captionFile).use { captions ->
+        CaptionPrefetch(fetch = ::captionFile).use { captions ->
             val source = if (allowUhd && vault.configured()) {
                 // Captions come from the HD listing; start them alongside the UHD attempt.
                 captions.start(fresh.version)
@@ -253,9 +292,24 @@ class BbcApi(private val context: Context) {
     }
     // Optional captions: any failure here yields "" (via CaptionPrefetch) and never aborts playback.
     private fun captionFile(version: String, listingXml: String?): String {
-        val url = selector(listingXml ?: listing(version, "iptv-all"), "captions").firstOrNull() ?: return ""
+        val url = selector(listingXml ?: get(listingUrl(version, "iptv-all")), "captions").firstOrNull() ?: return ""
         val ttml = get(url); require(ttml.length < 4_000_000 && ttml.contains("<tt"))
+        // Playback may have started without these captions; do not rewrite a file a later play could be reading.
+        if (Thread.currentThread().isInterrupted) return ""
         val file = context.cacheDir.resolve("captions-${Parsing.pid(version)}.ttml"); file.writeText(ttml); return file.toURI().toString()
     }
-    fun live(id: String): Stream { require(id.matches(Regex("[a-z0-9_]+"))); return hd(id, true) }
+    /** A live channel plays from the first master that loads, trying the listings in order. */
+    fun live(id: String): Stream {
+        require(id.matches(Regex("[a-z0-9_]+")))
+        var last: Exception? = null
+        for ((api, set) in hdListings) {
+            try {
+                val xml = get(listingUrl(id, set, api))
+                for (master in selector(xml, "video")) {
+                    try { liveStream(xml, master)?.let { return it } } catch (e: Exception) { last = e }
+                }
+            } catch (e: Exception) { last = e }
+        }
+        error(last?.message ?: "No compatible BBC stream returned")
+    }
 }

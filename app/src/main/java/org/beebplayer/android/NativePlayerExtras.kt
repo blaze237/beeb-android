@@ -27,7 +27,8 @@ internal const val SEEK_BAR_STEP_MS = 10_000L
 /** Supplementary metadata and consistent pink selection styling over the standard Media3 transport UI. */
 @OptIn(UnstableApi::class)
 class NativePlayerExtras(context: Context, private val player: ExoPlayer, private val playerView: PlayerView,
-                         private val episode: Programme?, title: String, private val nextAction: () -> Unit) : FrameLayout(context) {
+                         private val episode: Programme?, title: String, private val nextAction: () -> Unit,
+                         private val channelAction: ((Int) -> Unit)? = null) : FrameLayout(context) {
     private val metadata = LinearLayout(context)
     private var dialog: Dialog? = null
     private var activeSkip: Skip? = null
@@ -38,6 +39,16 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     val quality = button("", "Received stream quality") { qualityDialog() }
     val skip = button("Skip intro", "Skip intro") { activeSkip?.let { player.seekTo(it.endMs); show() } }
     private val nextButton = button("Play next", "Play next episode") { nextAction() }
+    // Live only: many remotes have no channel keys.
+    private val channelDown = button("Channel −", "Previous channel") { channelAction?.invoke(-1) }
+    private val channelUp = button("Channel +", "Next channel") { channelAction?.invoke(1) }
+    private val channelRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; visibility = GONE }
+    private val titleLabel = label(episode?.title ?: title, 24f)
+    private var liveTitle = title
+    private var liveInfo = ""
+    private var seekPreview = -1L
+    private val timeText = StringBuilder()
+    private val timeFormat = java.util.Formatter(timeText, Locale.getDefault())
     private val detailsButton = button("Details", "Programme details") { detailsDialog() }
     private val captionBadge = TextView(context).apply {
         text = "Captions temporarily on"
@@ -57,12 +68,12 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
 
     init {
         metadata.apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(18), dp(180), dp(16)); background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xD9000000.toInt(), Color.TRANSPARENT)) }
-        metadata.addView(label(episode?.title ?: title, 24f).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        metadata.addView(titleLabel.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         episode?.subtitle?.takeIf { it.isNotBlank() }?.let { metadata.addView(label(it, 17f)) }
         val details = listOfNotNull(episode?.duration?.takeIf { it.isNotBlank() }?.let { "Length: $it" }, broadcastDate(episode?.date.orEmpty()).takeIf { it.isNotBlank() }?.let { "Broadcast: $it" }).joinToString("  ·  ")
         if (details.isNotEmpty()) metadata.addView(label(details, 14f))
         episode?.summary?.takeIf { it.isNotBlank() }?.let { metadata.addView(label(it, 15f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }) }
-        metadata.contentDescription = "Programme details. " + listOfNotNull(episode?.title, episode?.subtitle, details, episode?.summary).joinToString(". ")
+        metadata.contentDescription = "Programme details. " + listOfNotNull(episode?.title ?: title.ifBlank { null }, episode?.subtitle, details, episode?.summary).joinToString(". ")
         // Metadata is display-only; Details opens only via the explicit button below.
         metadata.isFocusable = false; metadata.isClickable = false; metadata.isFocusableInTouchMode = false
         addView(metadata, LayoutParams(-1, -2, Gravity.TOP))
@@ -74,8 +85,19 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
         skip.visibility = GONE; nextButton.visibility = GONE; detailsButton.visibility = GONE
         addView(skip, LayoutParams(-2, dp(44), Gravity.RIGHT or Gravity.BOTTOM).apply { bottomMargin = dp(90); rightMargin = dp(24) })
         addView(nextButton, LayoutParams(-2, dp(44), Gravity.LEFT or Gravity.BOTTOM).apply { bottomMargin = dp(90); leftMargin = dp(24) })
+        if (channelAction != null) {
+            channelRow.addView(channelDown, LinearLayout.LayoutParams(-2, dp(42)).apply { marginEnd = dp(12) })
+            channelRow.addView(channelUp, LinearLayout.LayoutParams(-2, dp(42)))
+            // Just above the transport row, so Up from play reaches it and Up again reaches Details.
+            addView(channelRow, LayoutParams(-2, dp(42), Gravity.CENTER).apply { bottomMargin = dp(95) })
+        }
+        // The controller redraws the bar from the playing position; put the pending seek target back on top.
+        playerView.findViewById<androidx.media3.ui.PlayerControlView>(androidx.media3.ui.R.id.exo_controller)
+            ?.setProgressUpdateListener { _, _ -> drawSeekPreview() }
         playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
             visible = visibility == VISIBLE
+            if (channelAction != null) channelRow.visibility = visibility
+            skip.changeText(skipLabel())
             metadata.visibility = visibility; detailsButton.visibility = visibility; quality.visibility = if (quality.text.isNotEmpty()) visibility else GONE
             playerView.subtitleView?.setBottomPaddingFraction(if (visibility == VISIBLE) .22f else .08f)
             if (visibility != VISIBLE) (context as? android.app.Activity)?.currentFocus?.takeIf { !it.isShown }?.clearFocus()
@@ -103,6 +125,29 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
         if (play.id == View.NO_ID) play.id = View.generateViewId()
         seek.nextFocusUpId = play.id
         transportRow().forEach { it.nextFocusDownId = seek.id }
+        if (channelAction != null) {
+            if (channelUp.id == View.NO_ID) { channelUp.id = View.generateViewId(); channelDown.id = View.generateViewId(); detailsButton.id = View.generateViewId() }
+            transportRow().forEach { it.nextFocusUpId = channelUp.id }
+            for (b in listOf(channelDown, channelUp)) { b.nextFocusDownId = play.id; b.nextFocusUpId = detailsButton.id }
+            detailsButton.nextFocusDownId = channelUp.id
+        }
+    }
+    private fun seekBar(): View? = playerView.findViewById(androidx.media3.ui.R.id.exo_progress)
+    fun seekBarFocused(): Boolean = (context as? android.app.Activity)?.currentFocus?.let { it.isShown && it === seekBar() } == true
+    fun channelFocused(): Boolean = channelDown.hasFocus() || channelUp.hasFocus()
+    /** Show where a held seek will land; negative goes back to the playing position. */
+    fun previewSeek(ms: Long) { seekPreview = ms; drawSeekPreview() }
+    private fun drawSeekPreview() {
+        if (seekPreview < 0) return
+        (seekBar() as? androidx.media3.ui.TimeBar)?.setPosition(seekPreview)
+        playerView.findViewById<TextView>(androidx.media3.ui.R.id.exo_position)
+            ?.changeText(androidx.media3.common.util.Util.getStringForTime(timeText, timeFormat, seekPreview))
+    }
+    /** Live only: the programme changed, or another channel was picked. [info] goes into the Details dialog. */
+    fun setLive(title: String, info: String) {
+        liveTitle = title; liveInfo = info
+        titleLabel.changeText(title)
+        metadata.changeDescription("Programme details. $title")
     }
     /** Up from the seek bar must always reach the transport row; returns false when focus is elsewhere. */
     fun focusTransportFromSeek(): Boolean {
@@ -122,8 +167,10 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
         if (target.isShown) target.requestFocus() else play.requestFocus()
         // If the controller views haven't finished becoming visible, the first
         // request can fail silently and leave nothing focused. Retry once after layout.
+        // Focus already moved to another shown button (Retry on the error card) stays there.
         playerView.post {
-            if (focusedControl() == null) {
+            val now = (context as? android.app.Activity)?.currentFocus
+            if (now == null || !now.isShown || now is android.view.ViewGroup) {
                 if (target.isShown) target.requestFocus() else play.requestFocus()
             }
         }
@@ -139,7 +186,7 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     fun centerShouldToggle(): Boolean {
         val focused = (context as? android.app.Activity)?.currentFocus ?: return true
         if (!focused.isShown) return true
-        if (focused == skip || focused == nextButton || focused == quality || focused == detailsButton) return false
+        if (focused == skip || focused == nextButton || focused == quality || focused == detailsButton || channelFocused()) return false
         var parent = focused.parent
         while (parent != null) { if (parent === playerView) return focused === play || focused === seekTarget(); parent = parent.parent }
         return true
@@ -150,19 +197,36 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
     fun update(marker: Skip? = activeSkip, upcoming: Programme? = nextEpisode) {
         val previousSkip = activeSkip
         activeSkip = marker; nextEpisode = upcoming
-        skip.text = activeSkip?.title.orEmpty(); skip.contentDescription = activeSkip?.title
+        // Runs several times a second: a view is touched only when its value changed, as each set costs a layout pass.
+        skip.changeText(skipLabel()); skip.changeDescription(marker?.title)
         val skipAppeared = marker != null && (previousSkip?.title != marker.title || skip.visibility != VISIBLE)
-        skip.visibility = if (activeSkip == null) GONE else VISIBLE
+        skip.changeVisibility(marker != null)
         if (skipAppeared) announceSkip()
         val nearEnd = upcoming != null && (ended || player.duration > 0 && player.duration - player.currentPosition <= 30_000)
-        nextButton.contentDescription = upcoming?.let { "Play next episode: ${it.title} ${it.subtitle}".trim() } ?: "Play next episode"
-        nextButton.visibility = if (nearEnd) VISIBLE else GONE
-        if (!nearEnd && nextButton.hasFocus() || activeSkip == null && skip.hasFocus()) show()
+        nextButton.changeDescription(upcoming?.let { "Play next episode: ${it.title} ${it.subtitle}".trim() } ?: "Play next episode")
+        nextButton.changeVisibility(nearEnd)
+        if (!nearEnd && nextButton.hasFocus() || marker == null && skip.hasFocus()) show()
         if (ended && nearEnd && !endOfferShown && upcoming != null) { endOfferShown = true; offerUpNext(upcoming) }
-        val f = player.videoFormat
-        quality.text = when { f == null || f.height <= 0 -> ""; f.height >= 2160 && f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "4K HDR · HLG"; f.height >= 2160 && f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "4K HDR"; f.height >= 2160 -> "4K"; f.height >= 1080 -> "Full HD"; f.height >= 720 -> "HD"; else -> "SD" }
-        quality.visibility = if (visible && quality.text.isNotEmpty()) VISIBLE else GONE
+        quality.changeText(qualityLabel(player.videoFormat))
+        quality.changeVisibility(visible && quality.text.isNotEmpty())
     }
+    private fun qualityLabel(f: androidx.media3.common.Format?): String = when {
+        f == null || f.height <= 0 -> ""
+        f.height >= 2160 && f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> "4K HDR · HLG"
+        f.height >= 2160 && f.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> "4K HDR"
+        f.height >= 2160 -> "4K"
+        f.height >= 1080 -> "Full HD"
+        f.height >= 720 -> "HD"
+        else -> "SD"
+    }
+    /** With the controls hidden OK takes the skip, so the button says so. */
+    private fun skipLabel(): String = activeSkip?.title?.let { if (visible) it else "$it · OK" }.orEmpty()
+    val skipOffered: Boolean get() = !visible && activeSkip != null && skip.visibility == VISIBLE
+    /** Seconds until the next episode starts by itself, or null when it will not. */
+    fun countdown(seconds: Int?) = nextButton.changeText(if (seconds == null) "Play next" else "Play next · $seconds")
+    private fun TextView.changeText(value: String) { if (text.toString() != value) text = value }
+    private fun View.changeDescription(value: String?) { if (contentDescription != value) contentDescription = value }
+    private fun View.changeVisibility(shown: Boolean) { val value = if (shown) VISIBLE else GONE; if (visibility != value) visibility = value }
     /** End-state Up Next offer: a clear next-episode action after credits even when the 30s window was missed. Back still finishes (see PlaybackActivity). */
     fun onEnded(upcoming: Programme? = nextEpisode) {
         ended = true; endOfferShown = false
@@ -197,12 +261,14 @@ class NativePlayerExtras(context: Context, private val player: ExoPlayer, privat
         }.start()
     }
     /** [announce] only on the rewind that turns temporary captions on; later rewinds rely on the persistent badge. */
-    fun replayNotice(announce: Boolean = true) { if (announce) Toast.makeText(context, "Rewound 10 seconds · captions temporarily on", Toast.LENGTH_SHORT).show(); captionBadge.visibility = VISIBLE }
+    fun replayNotice(announce: Boolean = true) { if (announce) Toast.makeText(context, "Captions temporarily on", Toast.LENGTH_SHORT).show(); captionBadge.visibility = VISIBLE }
     fun dismissTransientNotice() { captionBadge.visibility = GONE }
     private fun present(d: Dialog) { dialog?.dismiss(); dialog = d; playerView.controllerShowTimeoutMs = 0; show(false); d.setOnDismissListener { dialog = null; playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS; show() }; d.show() }
     private fun detailsDialog() {
         val info = listOfNotNull(episode?.subtitle?.takeIf { it.isNotBlank() }, episode?.duration?.takeIf { it.isNotBlank() }?.let { "Length: $it" }, broadcastDate(episode?.date.orEmpty()).takeIf { it.isNotBlank() }?.let { "Broadcast: $it" }, episode?.summary?.takeIf { it.isNotBlank() }).joinToString("\n\n")
-        present(AlertDialog.Builder(context).setTitle(episode?.title ?: "Programme details").setMessage(info.ifBlank { "Programme information is unavailable." }).setPositiveButton("Close", null).create())
+            .ifBlank { liveInfo }
+        val heading = episode?.title ?: liveTitle.ifBlank { "Programme details" }
+        present(AlertDialog.Builder(context).setTitle(heading).setMessage(info.ifBlank { "Programme information is unavailable." }).setPositiveButton("Close", null).create())
     }
     private fun qualityDialog() {
         val f = player.videoFormat ?: return

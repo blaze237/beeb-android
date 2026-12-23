@@ -21,4 +21,9 @@ class ContinueWatchingTest {
         val nothingNext = record("c", completed = true, next = null, ageDays = 1)
         assertEquals(listOf(recentUpNext), continueWatching(listOf(recentUpNext, staleUpNext, nothingNext), now))
     }
+
+    @Test fun showsAtMostFortyNewestFirst() {
+        val all = (1..60).map { record("e$it", completed = false, next = null, ageDays = it.toLong()) }
+        assertEquals(all.take(CONTINUE_WATCHING_LIMIT), continueWatching(all.shuffled(), now))
+    }
 }
