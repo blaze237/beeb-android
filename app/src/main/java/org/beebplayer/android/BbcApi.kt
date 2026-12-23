@@ -104,10 +104,15 @@ class BbcApi(private val context: Context) {
         // Broadcasts are fetched concurrently (bounded) instead of N sequential requests; order is preserved
         // and any channel whose schedule fails or times out falls back to its bare name.
         return parallelOrdered(list, CHANNEL_THREADS, CHANNEL_TIMEOUT_MS, { (id, name) -> Channel(id, name) }) { (id, name) ->
-            val slot = Parsing.broadcast(json("https://ibl.api.bbc.co.uk/ibl/v1/channels/$id/broadcasts?per_page=20").optJSONObject("broadcasts")?.list("elements").orEmpty(), Instant.now())
-            val e = slot.current?.optJSONObject("episode")
-            Channel(id, name, e?.text("title") ?: name, artwork(e?.optJSONObject("images")), slot.nextTitle, slot.progress)
+            channel(id, name)
         }
+    }
+    /** What is on one channel now and next. Throws when its schedule cannot be fetched. */
+    fun channel(id: String, name: String): Channel {
+        require(id.matches(Regex("[a-z0-9_]+")))
+        val slot = Parsing.broadcast(json("https://ibl.api.bbc.co.uk/ibl/v1/channels/$id/broadcasts?per_page=20").optJSONObject("broadcasts")?.list("elements").orEmpty(), Instant.now())
+        val e = slot.current?.optJSONObject("episode")
+        return Channel(id, name, e?.text("title") ?: name, artwork(e?.optJSONObject("images")), slot.nextTitle, slot.progress)
     }
     private fun selector(xml: String, kind: String): List<String> {
         val parser = Xml.newPullParser(); parser.setInput(StringReader(xml)); var matching = false; val urls = mutableListOf<String>()

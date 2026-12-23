@@ -43,6 +43,13 @@ class LocalStore(context: Context) {
     fun lastChannel(id: String) { prefs.edit().putString("lastChannel", id).apply() }
     fun autoCaptions() = prefs.getBoolean("captionsOnRewind", true)
     fun autoCaptions(value: Boolean) { prefs.edit().putBoolean("captionsOnRewind", value).apply() }
+    /** The viewer's last explicit subtitle choice in the player; null means follow the system caption setting. */
+    fun subtitles(): Boolean? = if (prefs.contains("subtitles")) prefs.getBoolean("subtitles", false) else null
+    fun subtitles(value: Boolean) { prefs.edit().putBoolean("subtitles", value).apply() }
+    fun autoplayNext() = prefs.getBoolean("autoplayNext", true)
+    fun autoplayNext(value: Boolean) { prefs.edit().putBoolean("autoplayNext", value).apply() }
+    fun newestFirst() = prefs.getBoolean("newestFirst", false)
+    fun newestFirst(value: Boolean) { prefs.edit().putBoolean("newestFirst", value).apply() }
     fun setupHintSeen() = prefs.getBoolean("setupHintSeen", false)
     fun dismissSetupHint() { prefs.edit().putBoolean("setupHintSeen", true).apply() }
     fun recentSearches(): List<String> = runCatching {
